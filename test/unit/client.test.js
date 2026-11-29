@@ -1774,3 +1774,91 @@ test('mini handoff returns the desktop host from the mini window', async () => {
   assert.equal(calls[0].episodeIndex, 4);
   assert.equal(calls[0].positionSec, 12.5);
 });
+
+test('account modal polls QR login, syncs manually, logs out, and differentiates periodic vs immediate progress saves', async () => {
+  const savedBodies = [];
+  let intervalCb = null;
+  let pollCalls = 0;
+  let syncCalls = [];
+  let logoutCalls = 0;
+  const state = client(async (url, options = {}) => {
+    if (url === '/api/progress') {
+      savedBodies.push(JSON.parse(options.body));
+      return response({ success: true });
+    }
+    if (url === '/api/account/status') {
+      return response({
+        logged_in: pollCalls >= 1,
+        user: pollCalls >= 1 ? { user_id: 'u1', name: '手机端同步' } : null,
+        expired: false,
+        storage_encrypted: true,
+        notice: '',
+        sync: { syncing: false, last_sync_at: 1700000000000, need_relogin: false, pending_count: 0 },
+      });
+    }
+    if (url === '/api/account/login/qrcode') {
+      return response({ success: true, token: 'tok-qr', qrcode: 'data:image/png;base64,AA==' });
+    }
+    if (url === '/api/account/login/poll') {
+      pollCalls++;
+      return response({
+        success: true,
+        status: 'confirmed',
+        user: { user_id: 'u1', name: '手机端同步' },
+        sync_summary: { pulled_merged: 2, pushed: 1 },
+      });
+    }
+    if (url === '/api/account/sync') {
+      syncCalls.push(JSON.parse(options.body));
+      return response({
+        success: true,
+        notice: '同步完成',
+        summary: { pulled_merged: 1, pushed: 0 },
+        sync: { syncing: false, last_sync_at: 1700000010000, need_relogin: false, pending_count: 0 },
+      });
+    }
+    if (url === '/api/account/logout') {
+      logoutCalls++;
+      return response({ success: true });
+    }
+    return response([]);
+  }, {
+    setInterval(fn) { intervalCb = fn; return 1; },
+    setTimeout(fn) {
+      if (pollCalls === 0) fn();
+      return 2;
+    },
+  });
+
+  state.mountForTest();
+  await new Promise(resolve => setImmediate(resolve));
+  await state.openAccountModal();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.showAccountModal.value, true);
+  assert.equal(state.accountStatus.value.logged_in, true);
+  assert.equal(state.accountButtonLabel.value, '手机端同步');
+
+  await state.triggerAccountSync('manual');
+  assert.equal(syncCalls.at(-1).mode, 'manual');
+
+  await state.logoutAccount();
+  assert.equal(logoutCalls, 1);
+  assert.equal(state.accountStatus.value.logged_in, false);
+  state.closeAccountModal();
+  assert.equal(state.showAccountModal.value, false);
+
+  // 验证定时上报传 sync_immediate: false，暂停触发传 sync_immediate: true
+  state.activeSeries.value = { series_id: '1', series_title: '测试', total: 20 };
+  state.activeEpisodes.value = [{ vid: '11', vid_index: 1 }];
+  state.activeEpisodeIndex.value = 1;
+  state.viewMode.value = 'theater';
+  state.isPlaying.value = true;
+  state.videoEl.value = { duration: 100, currentTime: 15, paused: false, pause() {}, play: async () => {} };
+  state.onLoadedMetadata();
+  intervalCb();
+  assert.equal(savedBodies.at(-1).sync_immediate, false);
+  assert.equal(savedBodies.at(-1).episode_count, 20);
+
+  state.onPause();
+  assert.equal(savedBodies.at(-1).sync_immediate, true);
+});

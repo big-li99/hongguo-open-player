@@ -53,6 +53,21 @@
           </div>
         </div>
 
+        <!-- 账号登录与云端同步入口 -->
+        <button
+          class="account-trigger-btn"
+          :class="{ 'is-logged-in': accountStatus.logged_in, 'is-warn': accountNeedsRelogin }"
+          @click="openAccountModal"
+          :title="accountButtonTitle"
+        >
+          <span
+            v-if="accountStatus.logged_in"
+            class="account-status-dot"
+            :class="{ 'is-warn': accountNeedsRelogin, 'is-syncing': isSyncingAccount, 'is-ok': !accountNeedsRelogin && !isSyncingAccount }"
+          ></span>
+          <span class="account-trigger-label">{{ accountButtonLabel }}</span>
+        </button>
+
         <!-- 菜单与帮助入口 (类似 Android 三横线菜单图标) -->
         <div class="header-menu-container">
           <button 
@@ -227,6 +242,37 @@
 
       <!-- 剧集卡片网格列表 -->
       <div v-if="viewMode === 'catalog' && currentTab !== 'actors'" class="catalog-container">
+        <!-- 观影历史同步状态栏 -->
+        <div v-if="currentTab === 'history'" class="history-sync-bar">
+          <div class="history-sync-info">
+            <span
+              class="account-status-dot"
+              :class="{
+                'is-warn': accountNeedsRelogin,
+                'is-syncing': isSyncingAccount,
+                'is-ok': accountStatus.logged_in && !accountNeedsRelogin && !isSyncingAccount,
+                'is-idle': !accountStatus.logged_in
+              }"
+            ></span>
+            <span v-if="!accountStatus.logged_in">当前仅本地保存进度，登录红果账号后可与手机端互通观看进度</span>
+            <span v-else-if="accountNeedsRelogin">{{ accountStatus.sync?.last_error || accountStatus.notice || '红果账号登录态已过期，请重新扫码' }}</span>
+            <span v-else-if="isSyncingAccount">正在同步红果云端观看进度...</span>
+            <span v-else>
+              红果账号已连接（{{ accountStatus.user?.name || '已登录' }}）
+              <template v-if="accountStatus.sync?.last_sync_at"> · 最近同步 {{ formatSyncTime(accountStatus.sync.last_sync_at) }}</template>
+              <template v-if="accountStatus.sync?.pending_count"> · 待同步 {{ accountStatus.sync.pending_count }} 部</template>
+            </span>
+          </div>
+          <div class="history-sync-actions">
+            <button v-if="!accountStatus.logged_in || accountNeedsRelogin" class="history-sync-btn is-primary" @click="openAccountModal">
+              {{ accountNeedsRelogin ? '重新扫码' : '扫码同步' }}
+            </button>
+            <button v-else class="history-sync-btn" :disabled="isSyncingAccount" @click="triggerAccountSync('manual')">
+              {{ isSyncingAccount ? '同步中...' : '🔄 立即同步' }}
+            </button>
+          </div>
+        </div>
+
         <!-- 加载中指示器 -->
         <div v-if="loadingCatalog" class="drama-grid" aria-label="正在加载短剧" aria-busy="true">
           <div v-for="n in 8" :key="n" class="skeleton-card" aria-hidden="true">
@@ -1090,6 +1136,97 @@
         <div class="about-modal-footer">
           <button class="about-btn github-btn" @click="openGithubRepo">访问 GitHub 主页</button>
           <button class="about-btn confirm-btn" @click="closeAboutModal">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 红果账号与进度同步弹窗 -->
+    <div v-if="showAccountModal" class="account-modal-overlay" @click.self="closeAccountModal">
+      <div class="account-modal" role="dialog" aria-modal="true" tabindex="-1" aria-label="红果账号与观看进度同步">
+        <div class="account-modal-header">
+          <div class="account-modal-title-row">
+            <span class="account-modal-badge">☁️ 云端同步</span>
+            <h3 class="account-modal-title">红果账号与观看进度同步</h3>
+          </div>
+          <button class="modal-close-btn" @click="closeAccountModal" title="关闭 (Esc)">✕</button>
+        </div>
+
+        <div class="account-modal-body">
+          <!-- 未登录或需要重新扫码 -->
+          <template v-if="!accountStatus.logged_in || accountNeedsRelogin">
+            <p class="account-lead">
+              {{ accountNeedsRelogin ? '当前登录态已过期或失效，请重新扫码登录以恢复手机与电脑之间的观看进度同步。' : '请使用手机「红果免费短剧」App（我的 → 右上角菜单 → 扫一扫）登录，切勿使用微信/抖音/系统相机扫码；登录后即可让本地与账号观看进度双向同步。' }}
+            </p>
+            <div class="account-qr-box">
+              <div v-if="qrLoading" class="account-qr-placeholder">正在获取登录二维码...</div>
+              <div v-else-if="qrImage" class="account-qr-frame">
+                <img :src="qrImage" alt="红果扫码登录二维码" class="account-qr-img" />
+                <div v-if="qrState === 'scanned'" class="account-qr-overlay">
+                  <span>✅ 已扫码</span>
+                  <small>请在手机上确认登录</small>
+                </div>
+                <div v-else-if="qrState === 'expired'" class="account-qr-overlay">
+                  <span>⏳ 二维码已过期</span>
+                  <button class="account-action-btn is-primary" @click="requestLoginQr">刷新二维码</button>
+                </div>
+              </div>
+              <div v-else class="account-qr-placeholder">
+                <span>{{ qrNotice || '暂未获取到二维码' }}</span>
+                <button class="account-action-btn is-primary" @click="requestLoginQr">重新获取</button>
+              </div>
+            </div>
+            <p v-if="qrNotice && qrImage" class="account-qr-tip">{{ qrNotice }}</p>
+            <div class="account-isolation-note">
+              <strong>隐私与风控隔离：</strong>账号凭据仅用于同步观看进度；剧集取流、搜索与弹幕仍保持独立匿名设备通道。
+            </div>
+          </template>
+
+          <!-- 已登录且会话有效 -->
+          <template v-else>
+            <div class="account-profile-card">
+              <div class="account-profile-main">
+                <div class="account-avatar-fallback">{{ (accountStatus.user?.name || '红').slice(0, 1) }}</div>
+                <div class="account-profile-meta">
+                  <div class="account-profile-name">{{ accountStatus.user?.name || '红果用户' }}</div>
+                  <div class="account-profile-sub">
+                    <span v-if="accountStatus.user?.user_id">ID: {{ accountStatus.user.user_id }} · </span>
+                    <span>{{ accountStatus.storage_encrypted ? '系统密钥链已加密保存' : '本机私有权限文件保存' }}</span>
+                  </div>
+                </div>
+              </div>
+              <span class="account-conn-pill">已连接</span>
+            </div>
+
+            <div class="account-sync-summary">
+              <div class="account-sync-row">
+                <span class="meta-label">同步状态：</span>
+                <span class="meta-value">{{ isSyncingAccount ? '正在同步中...' : (accountStatus.sync?.last_error || accountStatus.sync?.last_notice || '一切正常') }}</span>
+              </div>
+              <div class="account-sync-row">
+                <span class="meta-label">最近同步：</span>
+                <span class="meta-value">{{ accountStatus.sync?.last_sync_at ? formatSyncTime(accountStatus.sync.last_sync_at, true) : '尚未同步' }}</span>
+              </div>
+              <div v-if="accountStatus.sync?.pending_count" class="account-sync-row">
+                <span class="meta-label">待上传进度：</span>
+                <span class="meta-value">{{ accountStatus.sync.pending_count }} 部</span>
+              </div>
+            </div>
+
+            <div class="account-actions-group">
+              <button class="account-action-btn is-primary" :disabled="isSyncingAccount" @click="triggerAccountSync('manual')">
+                {{ isSyncingAccount && syncModeRunning === 'manual' ? '正在双向同步...' : '🔄 立即双向同步' }}
+              </button>
+              <button class="account-action-btn" :disabled="isSyncingAccount" @click="triggerAccountSync('full_push')">
+                {{ isSyncingAccount && syncModeRunning === 'full_push' ? '正在全量推送...' : '📤 全量推送本地历史' }}
+              </button>
+            </div>
+            <p class="account-hint-text">日常自动同步会拉取云端进度并回传最近 20 条本地记录及新变更；如需把全部旧本地历史写入手机端，可点击「全量推送本地历史」。</p>
+          </template>
+        </div>
+
+        <div class="account-modal-footer">
+          <button v-if="accountStatus.logged_in" class="account-action-btn is-danger" :disabled="isSyncingAccount" @click="logoutAccount">退出登录（保留本地历史）</button>
+          <button class="about-btn confirm-btn" @click="closeAccountModal">关闭</button>
         </div>
       </div>
     </div>

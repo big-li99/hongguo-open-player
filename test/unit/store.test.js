@@ -107,3 +107,66 @@ test('player preferences persist with existing data and reject invalid values', 
   assert.throws(() => loaded.updatePreferences({ danmakuLikesPriority: 'not-a-bool' }));
   assert.throws(() => loaded.updatePreferences({ arbitrary: true }));
 });
+
+test('store merges cloud history without overwriting newer local updates and tracks pending sync count', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'player-sync-store-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(dir);
+
+  await store.updateProgress({
+    series_id: '7500000000000000010',
+    series_title: '本地剧集',
+    episode_index: 3,
+    episode_count: 60,
+    vid: '7600000000000000010',
+    position_sec: 20,
+    updated_at: 1000,
+  });
+  await store.updateProgress({
+    series_id: '7500000000000000020',
+    series_title: '较新本地剧',
+    episode_index: 8,
+    vid: '7600000000000000020',
+    position_sec: 55,
+    updated_at: 5000,
+  });
+  assert.equal(store.getPendingSyncCount(), 2);
+
+  const applied = await store.applyCloudMergedHistory([
+    {
+      expectedLocalUpdatedAt: 1000,
+      record: {
+        series_id: '7500000000000000010',
+        series_title: '本地剧集',
+        episode_index: 5,
+        vid: '7600000000000000010',
+        position_sec: 30,
+        watched_indexes: [3, 5],
+        updated_at: 3000,
+        sync_pending: false,
+        synced_at: 3000,
+      },
+    },
+    {
+      // 模拟异步拉取期间本地已经比预期更新：必须跳过覆盖
+      expectedLocalUpdatedAt: 2000,
+      record: {
+        series_id: '7500000000000000020',
+        episode_index: 2,
+        position_sec: 5,
+        updated_at: 2500,
+        sync_pending: false,
+      },
+    },
+  ]);
+
+  assert.deepEqual(applied, ['7500000000000000010']);
+  assert.equal(store.getSeriesProgress('7500000000000000010').episode_index, 5);
+  assert.equal(store.getSeriesProgress('7500000000000000010').episode_count, 60);
+  assert.equal(store.getSeriesProgress('7500000000000000020').episode_index, 8);
+  assert.equal(store.getPendingSyncCount(), 1);
+
+  await store.markProgressSynced([{ series_id: '7500000000000000020', updated_at: 5000 }], 6000);
+  assert.equal(store.getPendingSyncCount(), 0);
+  assert.equal(store.getSeriesProgress('7500000000000000020').synced_at, 6000);
+});

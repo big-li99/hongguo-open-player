@@ -369,6 +369,52 @@ function signedMetadataRequest(apiPath, values = {}, payload = null) {
     return { url, headers, body };
 }
 
+// 账号接口签名（登录态 Cookie 由调用方自行携带，不走 requestJson 的匿名设备 Cookie 注入）。
+// 仅保留账号资料与观看进度同步白名单路径。
+const ACCOUNT_API_ALLOWLIST = [
+    '/reading/user/info/v1/',
+    '/reading/bookapi/read_history/list/v1/',
+    '/reading/bookapi/read_progress/list/v1/',
+    '/reading/bookapi/multi-detail/v1/',
+    '/reading/bookapi/read_progress/upload/v1/',
+];
+function signedAccountRequest(apiPath, values = {}, identity, { payload = null, gzip = false, host = 'api5-normal-sinfonlinea.fqnovel.com' } = {}) {
+    if (!ACCOUNT_API_ALLOWLIST.includes(apiPath)) throw Object.assign(new Error('不支持的账号接口'), { code: 'APP_INPUT' });
+    if (![identity?.device_id, identity?.iid].every(value => typeof value === 'string' && /^\d{1,30}$/.test(value) && /[1-9]/.test(value))
+        || typeof identity?.cdid !== 'string' || !/^[a-f0-9-]{36}$/i.test(identity.cdid)) {
+        throw Object.assign(new Error('账号请求设备身份无效'), { code: 'APP_INPUT' });
+    }
+    const write = payload !== null;
+    const versionCode = write ? '73932' : '72232';
+    const versionName = write ? '7.3.9.32' : '7.2.2.32';
+    const device = { ...DEVICE, version_code: versionCode, version_name: versionName, manifest_version_code: versionCode,
+        update_version_code: versionCode, pv_player: versionCode, iid: identity.iid, device_id: identity.device_id, cdid: identity.cdid };
+    const body = write ? (gzip ? gzipSync(Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload))) : Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload))) : null;
+    const khronos = Math.floor(Date.now() / 1000), ticketBase = Date.now();
+    let requestTicket = ticketBase, query = '', url = '';
+    for (let n = 0; n < 128; n += 1) {
+        requestTicket = ticketBase + n;
+        query = pythonUrlEncode({ ...values, ...device, ts: String(khronos), _rticket: String(requestTicket) });
+        url = `https://${host}${apiPath}?${query}`;
+        if (branchOf(url, body, khronos) === 0) break;
+        if (n === 127) throw new Error('无法生成账号请求签名');
+    }
+    const headers = {
+        'User-Agent': SEARCH_UA.replace('72232', versionCode), Accept: 'application/json; charset=utf-8,application/x-protobuf',
+        'x-ss-req-ticket': String(requestTicket), 'x-tt-request-tag': 't=0;n=0', 'sdk-version': '2',
+        'passport-sdk-version': '50561', 'x-xs-from-web': '0', 'x-khronos': String(khronos),
+        'x-ladon': be32(khronos).toString('base64'), 'x-argus': le32(khronos).toString('base64'),
+        'x-gorgon': xGorgon(query, body, khronos, Math.floor(Math.random() * 65536)), 'x-helios': helios(khronos),
+        'x-medusa': buildMedusa(url, body, khronos, device), 'x-tt-dt': '',
+    };
+    if (body) {
+        headers['Content-Type'] = 'application/json; charset=utf-8';
+        headers['x-ss-stub'] = md5(body);
+        if (gzip) headers['Content-Encoding'] = 'gzip';
+    }
+    return { url, headers, body };
+}
+
 function parseFallback(value) {
     if (typeof value === 'string') { const parsed = jsonBody(value); return parsed?.fallback_api || value; }
     if (Array.isArray(value)) return str(value[0]);
@@ -1256,4 +1302,4 @@ async function fetchAppSeriesDetail(seriesId, options = {}) {
     throw attempt.lastError || Object.assign(new Error('App 分集列表为空'), { code: 'MISSING_MODEL' });
 }
 
-module.exports = { fetchAppPlayUrl, fetchAppSeriesDetail, detailRequest, parseAppSeriesDetail, DETAIL_APIS, clearEntryCache, isHevcCodec, signedSearchRequest, signedMetadataRequest, parseSearchInteger, requestJson, playbackRequest, singleVideoModelRequest, shortplayRequest, SEARCH_API, SEARCH_UA };
+module.exports = { fetchAppPlayUrl, fetchAppSeriesDetail, detailRequest, parseAppSeriesDetail, DETAIL_APIS, clearEntryCache, isHevcCodec, signedSearchRequest, signedMetadataRequest, signedAccountRequest, ACCOUNT_API_ALLOWLIST, parseSearchInteger, requestJson, playbackRequest, singleVideoModelRequest, shortplayRequest, SEARCH_API, SEARCH_UA };

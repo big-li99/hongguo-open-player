@@ -181,18 +181,112 @@ class StoreService {
       }
     }
     const sid = String(item.series_id);
-    const progress = {
-      series_id: sid,
-      series_title: item.series_title || '',
-      cover: item.cover || '',
-      episode_index: Number(item.episode_index) || 1,
-      vid: String(item.vid || ''),
-      position_sec: Number(item.position_sec) || 0,
-      duration_sec: Number(item.duration_sec) || 0,
-      watched_indexes: Array.isArray(item.watched_indexes) ? [...new Set(item.watched_indexes.filter(index => Number.isInteger(index) && index > 0))].slice(0, 10000) : [],
-      updated_at: Date.now()
-    };
-    return this.mutate(state => ({ state: { ...state, history: { ...state.history, [sid]: progress } }, result: progress }));
+    const updatedAt = Number.isFinite(Number(item.updated_at)) && Number(item.updated_at) > 0
+      ? Math.round(Number(item.updated_at))
+      : Date.now();
+    const episodeCount = Number.isInteger(Number(item.episode_count)) && Number(item.episode_count) > 0
+      ? Number(item.episode_count)
+      : 0;
+    return this.mutate(state => {
+      const prev = Object.hasOwn(state.history, sid) ? state.history[sid] : null;
+      const prevWatched = Array.isArray(prev?.watched_indexes) ? prev.watched_indexes : [];
+      const nextWatched = Array.isArray(item.watched_indexes) ? item.watched_indexes : prevWatched;
+      const progress = {
+        series_id: sid,
+        series_title: item.series_title || prev?.series_title || '',
+        cover: item.cover || prev?.cover || '',
+        episode_index: Number(item.episode_index) || 1,
+        episode_count: episodeCount || Number(prev?.episode_count) || 0,
+        vid: String(item.vid || ''),
+        position_sec: Number(item.position_sec) || 0,
+        duration_sec: Number(item.duration_sec) || 0,
+        watched_indexes: [...new Set(nextWatched.filter(index => Number.isInteger(index) && index > 0))].slice(0, 10000),
+        updated_at: updatedAt,
+        sync_pending: item.sync_pending !== false,
+        synced_at: Number.isFinite(Number(item.synced_at)) && Number(item.synced_at) > 0
+          ? Math.round(Number(item.synced_at))
+          : (Number(prev?.synced_at) || 0),
+      };
+      return { state: { ...state, history: { ...state.history, [sid]: progress } }, result: progress };
+    });
+  }
+
+  /**
+   * 原子写入云端合并后的观影历史，若异步拉取期间本地已产生更新的进度则跳过覆盖。
+   */
+  applyCloudMergedHistory(entries = []) {
+    if (!Array.isArray(entries) || entries.length === 0) return Promise.resolve([]);
+    return this.mutate(state => {
+      const history = { ...state.history };
+      const applied = [];
+      for (const entry of entries) {
+        const record = entry?.record;
+        if (!record || typeof record.series_id !== 'string' || !/^\d{1,30}$/.test(record.series_id)) continue;
+        const sid = record.series_id;
+        const current = Object.hasOwn(history, sid) ? history[sid] : null;
+        const expected = entry.expectedLocalUpdatedAt;
+        if (current && expected !== undefined && (Number(current.updated_at) || 0) > expected) {
+          continue;
+        }
+        const mergedWatched = [
+          ...(Array.isArray(current?.watched_indexes) ? current.watched_indexes : []),
+          ...(Array.isArray(record.watched_indexes) ? record.watched_indexes : []),
+        ];
+        history[sid] = {
+          series_id: sid,
+          series_title: record.series_title || current?.series_title || '',
+          cover: record.cover || current?.cover || '',
+          episode_index: Number(record.episode_index) || 1,
+          episode_count: Number(record.episode_count) || Number(current?.episode_count) || 0,
+          vid: String(record.vid || current?.vid || ''),
+          position_sec: Number(record.position_sec) || 0,
+          duration_sec: Number(record.duration_sec) || 0,
+          watched_indexes: [...new Set(mergedWatched.filter(index => Number.isInteger(index) && index > 0))].slice(0, 10000),
+          updated_at: Number(record.updated_at) || Date.now(),
+          sync_pending: Boolean(record.sync_pending),
+          synced_at: Number(record.synced_at) || 0,
+        };
+        applied.push(sid);
+      }
+      return { state: { ...state, history }, result: applied };
+    });
+  }
+
+  /**
+   * 将成功同步到云端的条目标记为已同步；若上传期间本地又产生了更新的进度则保留 sync_pending。
+   */
+  markProgressSynced(items = [], syncedAt = Date.now()) {
+    if (!Array.isArray(items) || items.length === 0) return Promise.resolve([]);
+    return this.mutate(state => {
+      const history = { ...state.history };
+      const marked = [];
+      for (const item of items) {
+        const sid = String(item?.series_id || '');
+        if (!sid || !Object.hasOwn(history, sid)) continue;
+        const current = history[sid];
+        const uploadedAt = Number(item?.updated_at) || 0;
+        if (uploadedAt > 0 && (Number(current.updated_at) || 0) > uploadedAt) {
+          continue;
+        }
+        history[sid] = {
+          ...current,
+          sync_pending: false,
+          synced_at: syncedAt,
+        };
+        marked.push(sid);
+      }
+      return { state: { ...state, history }, result: marked };
+    });
+  }
+
+  /**
+   * 统计本地待同步（含有效 vid 且 sync_pending === true）的历史条目数量
+   */
+  getPendingSyncCount() {
+    this.reloadDiskStateIfNeeded();
+    return Object.values(this.state.history).filter(
+      item => item && item.sync_pending === true && /^\d{6,30}$/.test(String(item.vid || ''))
+    ).length;
   }
 
   /**

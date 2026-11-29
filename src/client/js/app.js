@@ -453,6 +453,257 @@ const app = createApp({
     const appVersion = ref('');
     const showShortcutsModal = ref(false);
 
+    // ================= 红果账号与进度同步 =================
+    const accountStatus = ref({
+      logged_in: false,
+      user: null,
+      expires_at: 0,
+      expired: false,
+      storage_encrypted: false,
+      notice: '',
+      sync: {
+        syncing: false,
+        last_sync_at: 0,
+        last_pull_at: 0,
+        last_error: '',
+        last_notice: '',
+        last_summary: null,
+        need_relogin: false,
+        pending_count: 0,
+      },
+    });
+    const showAccountModal = ref(false);
+    const qrLoading = ref(false);
+    const qrImage = ref('');
+    const qrToken = ref('');
+    const qrState = ref('idle'); // 'idle' | 'pending' | 'scanned' | 'expired' | 'error'
+    const qrNotice = ref('');
+    const isSyncingAccount = ref(false);
+    const syncModeRunning = ref('');
+    let qrPollTimer = null;
+
+    const accountNeedsRelogin = computed(() => Boolean(
+      accountStatus.value.logged_in &&
+      (accountStatus.value.expired || accountStatus.value.sync?.need_relogin)
+    ));
+    const accountButtonLabel = computed(() => {
+      if (!accountStatus.value.logged_in) return '账号登录';
+      if (accountNeedsRelogin.value) return '登录已过期';
+      return accountStatus.value.user?.name || '红果账号';
+    });
+    const accountButtonTitle = computed(() => {
+      if (!accountStatus.value.logged_in) return '扫码登录红果账号，同步手机与电脑观看进度';
+      if (accountNeedsRelogin.value) return '红果账号登录态已失效，点击重新扫码';
+      return '红果账号已连接，点击查看或同步观看进度';
+    });
+
+    function formatSyncTime(ts, withDate = false) {
+      const num = Number(ts);
+      if (!Number.isFinite(num) || num <= 0) return '';
+      const d = new Date(num);
+      const pad = n => String(n).padStart(2, '0');
+      const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      if (!withDate) return hm;
+      return `${d.getMonth() + 1}/${d.getDate()} ${hm}:${pad(d.getSeconds())}`;
+    }
+
+    function applyAccountStatusPayload(data) {
+      if (!data || typeof data !== 'object' || typeof data.logged_in !== 'boolean') return false;
+      accountStatus.value = {
+        logged_in: Boolean(data.logged_in),
+        user: data.user || null,
+        expires_at: Number(data.expires_at) || 0,
+        expired: Boolean(data.expired),
+        storage_encrypted: Boolean(data.storage_encrypted),
+        notice: String(data.notice || ''),
+        sync: data.sync && typeof data.sync === 'object' ? data.sync : accountStatus.value.sync,
+      };
+      return true;
+    }
+
+    function stopQrPolling() {
+      if (qrPollTimer) {
+        clearTimeout(qrPollTimer);
+        qrPollTimer = null;
+      }
+    }
+
+    async function pollLoginStep(expectedToken) {
+      if (!showAccountModal.value || !expectedToken || expectedToken !== qrToken.value) return;
+      try {
+        const res = await fetch('/api/account/login/poll', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: expectedToken }),
+        });
+        const data = await res.json();
+        if (!showAccountModal.value || expectedToken !== qrToken.value) return;
+        if (data?.status === 'confirmed') {
+          stopQrPolling();
+          qrState.value = 'idle';
+          qrImage.value = '';
+          qrToken.value = '';
+          await fetchAccountStatus();
+          if (data.anonymous_warning) {
+            notify(data.anonymous_warning);
+          } else if (data.sync_summary) {
+            notify(`登录成功，已合并 ${data.sync_summary.pulled_merged || 0} 部云端记录并同步 ${data.sync_summary.pushed || 0} 部本地进度`);
+          } else {
+            notify('红果账号登录成功');
+          }
+          if (currentTab.value === 'history' && viewMode.value === 'catalog') loadCatalog();
+          return;
+        }
+        if (data?.status === 'expired') {
+          stopQrPolling();
+          qrState.value = 'expired';
+          qrNotice.value = data.notice || '二维码已过期，请刷新';
+          return;
+        }
+        if (data?.success === false) {
+          stopQrPolling();
+          qrState.value = 'error';
+          qrNotice.value = data.notice || data.error || '登录状态检查失败，请刷新重试';
+          return;
+        }
+        qrState.value = data?.scanned ? 'scanned' : 'pending';
+        qrNotice.value = data?.scanned
+          ? '已扫码，请在手机红果 App 上确认登录'
+          : '请打开「红果免费短剧」App（我的 → 右上角菜单 → 扫一扫），切勿用微信/抖音/系统相机扫码';
+        qrPollTimer = setTimeout(() => pollLoginStep(expectedToken), 2000);
+      } catch (_) {
+        if (!showAccountModal.value || expectedToken !== qrToken.value) return;
+        qrPollTimer = setTimeout(() => pollLoginStep(expectedToken), 2500);
+      }
+    }
+
+    async function requestLoginQr() {
+      stopQrPolling();
+      qrLoading.value = true;
+      qrState.value = 'idle';
+      qrNotice.value = '';
+      qrImage.value = '';
+      qrToken.value = '';
+      try {
+        const res = await fetch('/api/account/login/qrcode', { method: 'POST' });
+        const data = await res.json();
+        if (data?.success && data.qrcode && data.token) {
+          qrImage.value = data.qrcode;
+          qrToken.value = data.token;
+          qrState.value = 'pending';
+          qrNotice.value = '请打开「红果免费短剧」App（我的 → 右上角菜单 → 扫一扫），切勿用微信/抖音/系统相机扫码';
+          qrPollTimer = setTimeout(() => pollLoginStep(data.token), 2000);
+        } else {
+          qrState.value = 'error';
+          qrNotice.value = data?.notice || data?.error || '获取登录二维码失败，请重试';
+        }
+      } catch (_) {
+        qrState.value = 'error';
+        qrNotice.value = '获取登录二维码网络异常，请重试';
+      } finally {
+        qrLoading.value = false;
+      }
+    }
+
+    async function fetchAccountStatus({ autoSync = false } = {}) {
+      try {
+        const res = await fetch('/api/account/status');
+        if (!res?.ok) return null;
+        const data = await res.json();
+        if (!applyAccountStatusPayload(data)) return null;
+        if (autoSync && data.logged_in && !data.expired && !data.sync?.need_relogin) {
+          triggerAccountSync('auto', { silent: true });
+        }
+        return data;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function openAccountModal() {
+      showAppMenu.value = false;
+      showAccountModal.value = true;
+      await fetchAccountStatus();
+      if (!accountStatus.value.logged_in || accountNeedsRelogin.value) {
+        requestLoginQr();
+      }
+    }
+
+    function closeAccountModal() {
+      showAccountModal.value = false;
+      stopQrPolling();
+    }
+
+    async function triggerAccountSync(mode = 'manual', { silent = false } = {}) {
+      if (isSyncingAccount.value) return null;
+      if (!accountStatus.value.logged_in) {
+        if (!silent) openAccountModal();
+        return null;
+      }
+      isSyncingAccount.value = true;
+      syncModeRunning.value = mode;
+      try {
+        const res = await fetch('/api/account/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode }),
+        });
+        const data = await res.json();
+        if (data?.status) applyAccountStatusPayload(data.status);
+        else if (data?.sync) accountStatus.value = { ...accountStatus.value, sync: data.sync };
+
+        if (data?.need_relogin) {
+          if (!silent) notify(data.notice || '登录态已失效，请重新扫码登录');
+        } else if (data?.success) {
+          if (!silent) notify(data.notice || '观看进度同步完成');
+          if (currentTab.value === 'history' && viewMode.value === 'catalog' && (data.summary?.pulled_merged > 0 || !silent)) {
+            loadCatalog();
+          }
+        } else if (!silent) {
+          notify(data?.notice || data?.error || '同步失败，已保留本地进度');
+        }
+        return data;
+      } catch (_) {
+        if (!silent) notify('同步网络异常，已保留本地进度');
+        return null;
+      } finally {
+        isSyncingAccount.value = false;
+        syncModeRunning.value = '';
+      }
+    }
+
+    async function logoutAccount() {
+      stopQrPolling();
+      try {
+        await fetch('/api/account/logout', { method: 'POST' });
+        accountStatus.value = {
+          logged_in: false,
+          user: null,
+          expires_at: 0,
+          expired: false,
+          storage_encrypted: accountStatus.value.storage_encrypted,
+          notice: '',
+          sync: {
+            syncing: false,
+            last_sync_at: 0,
+            last_pull_at: 0,
+            last_error: '',
+            last_notice: '',
+            last_summary: null,
+            need_relogin: false,
+            pending_count: 0,
+          },
+        };
+        qrImage.value = '';
+        qrToken.value = '';
+        qrState.value = 'idle';
+        notify('已退出红果账号，本地观影历史已保留');
+        requestLoginQr();
+      } catch (_) {
+        notify('退出登录失败，请稍后重试');
+      }
+    }
+
     function toggleAppMenu() {
       showAppMenu.value = !showAppMenu.value;
     }
@@ -2158,8 +2409,11 @@ const app = createApp({
       return set ? set.has(index) : false;
     }
 
-    function saveProgressNow() {
+    function saveProgressNow(options = {}) {
       if (!activeSeries.value || !progressReady || viewMode.value !== 'theater') return;
+      const immediate = options && typeof options === 'object' && 'immediate' in options
+        ? Boolean(options.immediate)
+        : true;
       if (isMiniMode && window.hongguoDesktop?.notifyProgress) {
         window.hongguoDesktop.notifyProgress({
           seriesId: activeSeries.value.series_id,
@@ -2178,10 +2432,12 @@ const app = createApp({
           series_title: activeSeries.value.series_title,
           cover: activeSeries.value.cover,
           episode_index: activeEpisodeIndex.value,
+          episode_count: activeSeries.value.total || activeEpisodes.value.length || 0,
           vid: curEp?.vid || '',
           position_sec: currentTime.value,
           duration_sec: duration.value,
-          watched_indexes: [...(watchedMap.value.get(activeSeries.value.series_id) || [])]
+          watched_indexes: [...(watchedMap.value.get(activeSeries.value.series_id) || [])],
+          sync_immediate: immediate,
         })
       }).then(response => { if (!response.ok) throw new Error('保存失败'); }).catch(() => notify('观看进度保存失败，请检查数据目录是否可写'));
     }
@@ -2218,6 +2474,11 @@ const app = createApp({
         if (showAppMenu.value) {
           e.preventDefault();
           closeAppMenu();
+          return;
+        }
+        if (showAccountModal.value) {
+          e.preventDefault();
+          closeAccountModal();
           return;
         }
         if (showShortcutsModal.value) {
@@ -2335,8 +2596,13 @@ const app = createApp({
       keepPlayerFocus();
     }
 
+    const onPageHide = () => saveProgressNow({ immediate: true });
+
     onMounted(() => {
-      if (!isMiniMode) fetchDeviceInfo();
+      if (!isMiniMode) {
+        fetchDeviceInfo();
+        fetchAccountStatus({ autoSync: true });
+      }
       loadPreferences();
       if (isMiniMode) {
         initMiniPlayer().catch(err => notify('小窗初始化失败: ' + err.message));
@@ -2349,7 +2615,7 @@ const app = createApp({
       window.addEventListener('mousemove', handleWindowMouseMove);
       document.addEventListener?.('pointerdown', handleGlobalPointerDown, true);
       document.addEventListener?.('focusin', handleGlobalFocusIn);
-      window.addEventListener('pagehide', saveProgressNow);
+      window.addEventListener('pagehide', onPageHide);
       if (isMiniMode) {
         // 小窗关闭前把最新进度通知给主进程，让主窗口 UI 能同步
         window.addEventListener('pagehide', () => {
@@ -2410,15 +2676,16 @@ const app = createApp({
           try { navigator.mediaSession.setActionHandler(name, handler); } catch (_) {}
         }
       }
-      // 定时每 4 秒静默上报进度
+      // 定时每 4 秒静默上报进度（后端对云端上报做 20 秒节流）
       progressTimer = setInterval(() => {
         if (viewMode.value === 'theater' && isPlaying.value) {
-          saveProgressNow();
+          saveProgressNow({ immediate: false });
         }
       }, 4000);
     });
 
     onUnmounted(() => {
+      stopQrPolling();
       bytevc2Session?.stop();
       stopDanmakuAnimation();
       hostUnsubscribers.splice(0).forEach(unsubscribe => { try { unsubscribe?.(); } catch (_) {} });
@@ -2427,7 +2694,7 @@ const app = createApp({
       window.removeEventListener('mousemove', handleWindowMouseMove);
       document.removeEventListener?.('pointerdown', handleGlobalPointerDown, true);
       document.removeEventListener?.('focusin', handleGlobalFocusIn);
-      window.removeEventListener('pagehide', saveProgressNow);
+      window.removeEventListener('pagehide', onPageHide);
       document.removeEventListener?.('fullscreenchange', fullscreenChanged);
       clearTimeout(toastTimer); clearTimeout(osdTimer);
       setControlsHidden(false);
@@ -2569,7 +2836,27 @@ const app = createApp({
       openGithubRepo,
       resetDevice,
       currentDeviceId,
-      isResettingDevice
+      isResettingDevice,
+      accountStatus,
+      accountNeedsRelogin,
+      accountButtonLabel,
+      accountButtonTitle,
+      showAccountModal,
+      qrLoading,
+      qrImage,
+      qrToken,
+      qrState,
+      qrNotice,
+      isSyncingAccount,
+      syncModeRunning,
+      formatSyncTime,
+      fetchAccountStatus,
+      openAccountModal,
+      closeAccountModal,
+      requestLoginQr,
+      stopQrPolling,
+      triggerAccountSync,
+      logoutAccount
     };
   }
 });

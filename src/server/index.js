@@ -8,6 +8,8 @@ const dramaService = require('./services/dramaService');
 const streamService = require('./services/streamService');
 const storeService = require('./services/storeService');
 const logger = require('./services/logger');
+const getAccountService = () => require('./native/account').getAccountService();
+const getProgressSyncService = () => require('./services/progressSyncService').getProgressSyncService();
 
 const app = express();
 const PORT = process.env.PORT || 8899;
@@ -187,7 +189,10 @@ app.get('/api/search', async (req, res) => {
 app.get('/api/series/:seriesId', async (req, res) => {
   try {
     const { seriesId } = req.params;
-    const detail = await dramaService.getSeriesDetail(seriesId);
+    const [detail] = await Promise.all([
+      dramaService.getSeriesDetail(seriesId),
+      getProgressSyncService().syncForSeriesOpen(seriesId).catch(() => {}),
+    ]);
     // 注入用户本地观看历史及收藏状态
     const savedProgress = storeService.getSeriesProgress(seriesId);
     const isFav = storeService.isFavorite(seriesId);
@@ -258,7 +263,8 @@ app.post('/api/search-history', async (req, res) => {
   }
 });
 
-app.get('/api/history', (req, res) => {
+app.get('/api/history', async (_req, res) => {
+  await getProgressSyncService().syncForHistoryView().catch(() => {});
   res.json(storeService.getHistory());
 });
 
@@ -266,7 +272,92 @@ app.post('/api/progress', async (req, res) => {
   try {
     const item = req.body;
     const updated = await storeService.updateProgress(item);
+    getProgressSyncService().onLocalProgressSaved(updated, {
+      immediate: Boolean(item?.sync_immediate),
+    });
     res.json({ success: true, progress: updated });
+  } catch (err) {
+    sendApiError(res, err);
+  }
+});
+
+/**
+ * 6.5 账号扫码登录与云端观看进度同步
+ */
+app.get('/api/account/status', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    ...getAccountService().status(),
+    sync: getProgressSyncService().getStatus(),
+  });
+});
+
+app.post('/api/account/login/qrcode', async (_req, res) => {
+  try {
+    const result = await getAccountService().startLogin();
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendApiError(res, err);
+  }
+});
+
+app.post('/api/account/login/poll', async (req, res) => {
+  const token = req.body?.token;
+  if (typeof token !== 'string' || !token.trim() || token.length > 200) {
+    return res.status(400).json({ error: '二维码会话标识无效' });
+  }
+  try {
+    const account = getAccountService();
+    const syncService = getProgressSyncService();
+    const result = await account.pollLogin(token.trim());
+    if (result.status === 'confirmed') {
+      const profilePromise = account.profile({ timeoutMs: 2500 }).catch(() => null);
+      const syncPromise = syncService.syncBidirectional({ mode: 'auto', pushLimit: 20, timeoutMs: 3000 }).catch(() => null);
+      const [profileRes, syncRes] = await Promise.all([
+        Promise.race([profilePromise, new Promise(resolve => setTimeout(() => resolve(null), 2000))]),
+        Promise.race([syncPromise, new Promise(resolve => setTimeout(() => resolve(null), 3000))]),
+      ]);
+      if (profileRes?.user?.name) {
+        result.user = { ...result.user, ...profileRes.user };
+      }
+      if (profileRes?.anonymous) {
+        result.anonymous_warning = profileRes.notice;
+      }
+      if (syncRes?.summary) {
+        result.sync_summary = syncRes.summary;
+      }
+      result.sync = syncService.getStatus();
+    }
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendApiError(res, err);
+  }
+});
+
+app.post('/api/account/logout', (_req, res) => {
+  const result = getAccountService().logout();
+  getProgressSyncService().onLogout();
+  res.set('Cache-Control', 'no-store');
+  res.json(result);
+});
+
+app.post('/api/account/sync', async (req, res) => {
+  const mode = req.body?.mode || 'manual';
+  if (!['auto', 'manual', 'full_push'].includes(mode)) {
+    return res.status(400).json({ error: '同步模式无效' });
+  }
+  try {
+    const syncResult = await getProgressSyncService().syncBidirectional({ mode, pushLimit: 20 });
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ...syncResult,
+      status: {
+        ...getAccountService().status(),
+        sync: getProgressSyncService().getStatus(),
+      },
+    });
   } catch (err) {
     sendApiError(res, err);
   }

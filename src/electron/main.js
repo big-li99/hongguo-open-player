@@ -659,6 +659,9 @@ if (!gotTheLock) {
     require('../server/services/streamService').shutdown();
     serverInstance.close();
     serverInstance.closeAllConnections?.();
-    require('../server/services/storeService').pending.catch(console.error).finally(() => app.quit());
+    Promise.allSettled([
+      require('../server/services/storeService').pending,
+      require('../server/services/progressSyncService').getProgressSyncService().flushPending({ timeoutMs: 1500 }),
+    ]).catch(console.error).finally(() => app.quit());
   });
 }

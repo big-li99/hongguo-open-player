@@ -298,3 +298,92 @@ test('device reset clears playback channel EMPTY_RESPONSE cooldown immediately',
   assert.equal(play.url, 'https://qznovelvod.com/video_40100.mp4');
   assert.ok(playbackAttempts > 0, 'device reset should clear playback cooldown so upstream is queried');
 });
+
+test('account & sync endpoints require session, validate inputs, and coordinate /api/series and /api/history', async t => {
+  const accountModule = require('../../src/server/native/account');
+  const syncModule = require('../../src/server/services/progressSyncService');
+  const dramaService = require('../../src/server/services/dramaService');
+  const storeService = require('../../src/server/services/storeService');
+
+  accountModule.resetAccountService();
+  syncModule.resetProgressSyncService();
+  const originalGetDetail = dramaService.getSeriesDetail;
+  const originalAccountGet = accountModule.getAccountService;
+  const originalSyncGet = syncModule.getProgressSyncService;
+
+  const seriesId = '7500000000000001111';
+  const vid = '7600000000000001111';
+  let uploadCalls = 0;
+  const fakeAccount = {
+    loggedIn: () => true,
+    status: () => ({ success: true, logged_in: true, user: { user_id: 'u1', name: '测试号' }, expires_at: 0, expired: false, storage_encrypted: false, notice: '' }),
+    startLogin: async () => ({ success: true, token: 'tok1', qrcode: 'data:image/png;base64,AA==' }),
+    pollLogin: async () => ({ success: true, status: 'pending', scanned: false }),
+    logout: () => ({ success: true }),
+    profile: async () => ({ success: true, anonymous: false, user: { user_id: 'u1', name: '测试号' } }),
+    history: async () => ({
+      success: true,
+      items: [{ series_id: seriesId, vid, title: '同步短剧', episode_index: 4, episode_count: 30, position_ms: 21000, duration_ms: 90000, watched_at: Date.now() + 10000 }],
+    }),
+    reportProgress: async () => { uploadCalls++; return { success: true }; },
+    reportProgressBatch: async items => ({ success: true, uploaded: items, failed: [], auth_failed: false }),
+  };
+  const fakeSync = syncModule.createProgressSyncService({ accountService: fakeAccount, storeService });
+  accountModule.getAccountService = () => fakeAccount;
+  syncModule.getProgressSyncService = () => fakeSync;
+  dramaService.getSeriesDetail = async id => ({ series_id: id, series_title: '同步短剧', total: 30, episodes: [{ vid, vid_index: 4 }] });
+
+  t.after(() => {
+    dramaService.getSeriesDetail = originalGetDetail;
+    accountModule.getAccountService = originalAccountGet;
+    syncModule.getProgressSyncService = originalSyncGet;
+    accountModule.resetAccountService();
+    syncModule.resetProgressSyncService();
+  });
+
+  const { server, port } = await startServer(0);
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = `http://127.0.0.1:${port}`;
+
+  assert.equal((await fetch(`${base}/api/account/status`)).status, 401);
+
+  const home = await fetch(base);
+  const Cookie = home.headers.get('set-cookie').split(';')[0];
+  const apiFetch = (url, opts = {}) => fetch(url, { ...opts, headers: { Cookie, ...opts.headers } });
+
+  const statusRes = await apiFetch(`${base}/api/account/status`);
+  assert.equal(statusRes.status, 200);
+  const statusData = await statusRes.json();
+  assert.equal(statusData.logged_in, true);
+  assert.ok(statusData.sync);
+
+  assert.equal((await apiFetch(`${base}/api/account/sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'invalid' }),
+  })).status, 400);
+
+  // 打开剧集并发核对云端进度并注入 saved_progress
+  const detailRes = await apiFetch(`${base}/api/series/${seriesId}`);
+  assert.equal(detailRes.status, 200);
+  const detailData = await detailRes.json();
+  assert.equal(detailData.saved_progress.episode_index, 4);
+  assert.equal(detailData.saved_progress.position_sec, 21);
+
+  // /api/history 仍保持返回纯数组
+  const histRes = await apiFetch(`${base}/api/history`);
+  assert.equal(histRes.status, 200);
+  const histData = await histRes.json();
+  assert.ok(Array.isArray(histData));
+  assert.ok(histData.some(item => item.series_id === seriesId));
+
+  // /api/progress 异步触发云端上报且不阻塞返回
+  const progRes = await apiFetch(`${base}/api/progress`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ series_id: seriesId, vid, episode_index: 4, position_sec: 48, sync_immediate: true }),
+  });
+  assert.equal(progRes.status, 200);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(uploadCalls, 1);
+});
