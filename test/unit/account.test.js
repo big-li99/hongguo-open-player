@@ -12,6 +12,8 @@ const {
   safeMessage,
   normalizeCover,
   buildProgressBookEntry,
+  buildHistoryUpdateEntry,
+  serializeHistoryUpdateBody,
 } = require('../../src/server/native/account');
 const { signedAccountRequest, ACCOUNT_API_ALLOWLIST } = require('../../src/server/native/app-source');
 
@@ -172,17 +174,22 @@ test('QR login flow persists credentials with device snapshot, rejects untrusted
   assert.equal(fs.existsSync(path.join(dir, 'account_session.json')), false);
 });
 
-test('account history parses read_progress, falls back to read_history, enriches titles, and uploads batches', async t => {
+test('account history merges read_progress and read_history, enriches titles, and dual-writes history + progress', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-history-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const uploadedPayloads = [];
+  const historyPayloads = [];
+  const callOrder = [];
   let mode = 'primary';
+  let failHistoryWrite = false;
+  let nestedErrorCode = false;
   const service = createAccountService({
     dataDir: dir,
     identityProvider: async () => makeIdentity(),
     apiTransport: async ({ url, data }) => {
       if (url.includes('/read_progress/list/')) {
+        if (nestedErrorCode) return { status: 200, data: JSON.stringify({ code: 0, data: { error_code: 100103 } }) };
         if (mode === 'fallback') return { status: 200, data: JSON.stringify({ code: 0, video_data: [] }) };
         return {
           status: 200,
@@ -222,7 +229,14 @@ test('account history parses read_progress, falls back to read_history, enriches
           }),
         };
       }
+      if (url.includes('/read_history/update/')) {
+        callOrder.push('history');
+        if (failHistoryWrite) return { status: 200, data: JSON.stringify({ code: 100103 }) };
+        historyPayloads.push(Buffer.from(data).toString('utf8'));
+        return { status: 200, data: JSON.stringify({ code: 0 }) };
+      }
       if (url.includes('/read_progress/upload/')) {
+        callOrder.push('progress');
         uploadedPayloads.push(JSON.parse(Buffer.from(data).toString('utf8')));
         return { status: 200, data: JSON.stringify({ code: 0 }) };
       }
@@ -234,15 +248,39 @@ test('account history parses read_progress, falls back to read_history, enriches
   const h1 = await service.history();
   assert.equal(h1.success, true);
   assert.equal(h1.source, 'read_progress');
-  assert.equal(h1.items[0].title, '补全剧名');
-  assert.equal(h1.items[0].episode_count, 80);
-  assert.equal(h1.items[0].position_ms, 45000);
-  assert.match(h1.items[0].cover, /p3-novel\.byteimg\.com/);
+  assert.equal(h1.items.length, 2);
+  const item1 = h1.items.find(i => i.series_id === '7500000000000000001');
+  assert.equal(item1.title, '补全剧名');
+  assert.equal(item1.episode_count, 80);
+  assert.equal(item1.position_ms, 45000);
+  assert.match(item1.cover, /p3-novel\.byteimg\.com/);
 
   mode = 'fallback';
   const h2 = await service.history();
   assert.equal(h2.source, 'read_history');
   assert.equal(h2.items[0].title, '回退短剧');
+
+  nestedErrorCode = true;
+  const hErr = await service.history();
+  assert.equal(hErr.success, false);
+  assert.equal(hErr.auth_failed, true);
+  nestedErrorCode = false;
+
+  // 验证 19 位大整数不带引号序列化
+  const rawHistoryJson = serializeHistoryUpdateBody([
+    buildHistoryUpdateEntry({
+      series_id: '7500000000000000011',
+      vid: '7600000000000000011',
+      episode_index: 5,
+      position_sec: 12.5,
+      duration_sec: 60,
+      episode_count: 88,
+      updated_at: 1700000000000,
+    }),
+  ]);
+  assert.ok(rawHistoryJson.includes('"book_id":7500000000000000011,'));
+  assert.ok(rawHistoryJson.includes('"vid":7600000000000000011,'));
+  assert.ok(rawHistoryJson.includes('"episode_cnt":88'));
 
   const batchItems = Array.from({ length: 12 }, (_, idx) => ({
     series_id: `75000000000000000${String(idx + 10)}`,
@@ -255,10 +293,17 @@ test('account history parses read_progress, falls back to read_history, enriches
   const batchRes = await service.reportProgressBatch(batchItems, { batchSize: 10 });
   assert.equal(batchRes.success, true);
   assert.equal(batchRes.uploaded.length, 12);
+  assert.equal(historyPayloads.length, 2);
   assert.equal(uploadedPayloads.length, 2);
+  assert.deepEqual(callOrder, ['history', 'progress', 'history', 'progress']);
   assert.equal(uploadedPayloads[0].write_mode, 1);
   assert.equal(uploadedPayloads[0].books[0].current_play_time, 15500);
   assert.equal(uploadedPayloads[0].books[0].read_timestamp_ms, 1700000000000);
+  assert.equal(uploadedPayloads[0].books[0].check_timestamp, false);
+
+  failHistoryWrite = true;
+  const failRes = await service.reportProgress(batchItems[0]);
+  assert.equal(failRes.success, false);
 
   assert.equal(buildProgressBookEntry({ series_id: '123', vid: '456' }), null);
 });

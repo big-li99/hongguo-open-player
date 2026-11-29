@@ -88,10 +88,66 @@ function buildProgressBookEntry(item) {
     book_type: 2,
     progress_rate: rate,
     player_cumulative_total_duration: posMs,
+    progress_type: 0,
+    channel_id: 0,
+    cur_channel_id: 0,
+    check_timestamp: false,
+    is_listen_mode: false,
+    is_local_book: false,
+    listen_and_read: false,
+    page_index: 0,
+    page_progress_rate: 0,
+    paragraph_offset: 0,
+    tone_id: 0,
   };
   const count = Number(item?.episodeCount ?? item?.episode_count);
   if (Number.isInteger(count) && count > 0) book.episode_count = count;
   return book;
+}
+
+function buildHistoryUpdateEntry(item) {
+  const bookId = digits(item?.seriesId ?? item?.series_id);
+  const vid = digits(item?.vid);
+  const index = Number(item?.episodeIndex ?? item?.episode_index);
+  if (!/^\d{6,30}$/.test(bookId) || !/^\d{6,30}$/.test(vid) || !Number.isInteger(index) || index < 1) {
+    return null;
+  }
+  const posMs = Math.max(0, Math.round((Number(item?.positionSec ?? item?.position_sec) || 0) * 1000));
+  const totalMs = Math.max(0, Math.round((Number(item?.durationSec ?? item?.duration_sec) || 0) * 1000));
+  const updatedMs = toMs(item?.updatedAt ?? item?.updated_at) || Date.now();
+  const count = Number(item?.episodeCount ?? item?.episode_count);
+  return {
+    book_id: `__NUM_${bookId}__`,
+    book_type: 2,
+    vid: `__NUM_${vid}__`,
+    vid_index: index,
+    chapter_index: 0,
+    current_play_position: posMs,
+    player_accumulate_total_time: posMs,
+    read_timestamp_ms: updatedMs,
+    update_timestamp_ms: updatedMs,
+    is_delete: false,
+    is_interactive_game: false,
+    is_listen_mode: false,
+    is_multi_season: 0,
+    season_index: 0,
+    duration: totalMs,
+    episode_cnt: Number.isInteger(count) && count > 0 ? count : 0,
+    digged_count: 0,
+    user_digg: false,
+    origin_novel_book_id: 0,
+    recent_reads: 0,
+    retain_video_play_time: 0,
+    series_play_cnt: 0,
+    tone_id: 0,
+    use_soft_delete: false,
+    meet_guide_comment_tag: false,
+    user_playlet_comment_flag: false,
+  };
+}
+
+function serializeHistoryUpdateBody(entries) {
+  return JSON.stringify({ update_datas: entries }).replace(/"__NUM_(\d{6,30})__"/g, '$1');
 }
 
 function isAuthFailure(error) {
@@ -381,6 +437,10 @@ function createAccountService(options = {}) {
     if (code !== 0) {
       throw Object.assign(new Error(`账号接口拒绝请求（code=${code}）`), { code: 'BUSINESS_REJECTED', businessCode: code });
     }
+    const errCode = Number(parsed?.error_code ?? parsed?.data?.error_code ?? 0);
+    if (errCode !== 0) {
+      throw Object.assign(new Error(`账号接口返回业务错误（error_code=${errCode}）`), { code: 'BUSINESS_REJECTED', businessCode: errCode });
+    }
     return parsed;
   }
 
@@ -610,8 +670,6 @@ function createAccountService(options = {}) {
   async function history({ timeoutMs = REQUEST_TIMEOUT, limit = 50, enrich = true } = {}) {
     if (!loggedIn()) return needLogin();
     try {
-      let items = [];
-      let source = 'read_progress';
       const payload = await apiRequest('/reading/bookapi/read_progress/list/v1/', {
         book_types: '2',
         limit: String(limit),
@@ -620,18 +678,50 @@ function createAccountService(options = {}) {
       const rows = Array.isArray(payload?.video_data) ? payload.video_data
         : Array.isArray(data.video_data) ? data.video_data
         : Array.isArray(data.data?.video_data) ? data.data.video_data : [];
-      items = rows.map(mapProgressRow).filter(Boolean);
-      if (!items.length) {
-        source = 'read_history';
-        const fallback = await apiRequest('/reading/bookapi/read_history/list/v1/', {
+      const progressItems = rows.map(mapProgressRow).filter(Boolean);
+
+      let historyItems = [];
+      try {
+        const histPayload = await apiRequest('/reading/bookapi/read_history/list/v1/', {
           book_type: '2', limit: '0', offset: '0', last_min_read_timestamp_ms: '0',
           full_field: 'true', is_first_load: 'true', query_soft_deleted: 'false',
         }, { timeoutMs });
-        const list = Array.isArray(fallback?.data?.data_list) ? fallback.data.data_list : [];
-        items = list.filter(row => row && !row.is_delete).map(mapProgressRow).filter(Boolean);
+        const list = Array.isArray(histPayload?.data?.data_list) ? histPayload.data.data_list : [];
+        historyItems = list.filter(row => row && !row.is_delete).map(mapProgressRow).filter(Boolean);
+      } catch (histErr) {
+        logger.warn('Account', `读取历史列表补充通道失败: ${safeMessage(histErr)}`);
       }
+
+      const mergedMap = new Map();
+      for (const item of progressItems) {
+        mergedMap.set(item.series_id, { ...item });
+      }
+      for (const item of historyItems) {
+        const existing = mergedMap.get(item.series_id);
+        if (!existing) {
+          mergedMap.set(item.series_id, item);
+          continue;
+        }
+        if (!existing.title && item.title) existing.title = item.title;
+        if (!existing.cover && item.cover) existing.cover = item.cover;
+        if (!existing.episode_count && item.episode_count) existing.episode_count = item.episode_count;
+        if (!existing.vid && item.vid) existing.vid = item.vid;
+        if (item.watched_at > existing.watched_at) {
+          if (item.episode_index > existing.episode_index || (item.episode_index === existing.episode_index && item.position_ms > existing.position_ms)) {
+            existing.episode_index = item.episode_index;
+            existing.position_ms = item.position_ms;
+            if (item.duration_ms > 0) existing.duration_ms = item.duration_ms;
+            if (item.vid) existing.vid = item.vid;
+          }
+          existing.watched_at = item.watched_at;
+        }
+      }
+
+      const items = [...mergedMap.values()];
+      const source = progressItems.length === 0 && historyItems.length > 0 ? 'read_history' : 'read_progress';
       if (enrich) await enrichTitles(items, { timeoutMs });
       items.sort((a, b) => b.watched_at - a.watched_at);
+      logger.info('Account', `拉取云端观看记录完成: source=${source}, progress=${progressItems.length}, history=${historyItems.length}, merged=${items.length}`);
       return { success: true, items, source, notice: items.length ? '' : '暂无云端播放记录', error: '' };
     } catch (error) {
       logger.warn('Account', `播放记录获取失败: ${safeMessage(error)}`);
@@ -640,18 +730,29 @@ function createAccountService(options = {}) {
     }
   }
 
+  async function uploadSyncChunk(chunk, timeoutMs) {
+    await apiRequest('/reading/bookapi/read_history/update/v1/', {}, {
+      payload: serializeHistoryUpdateBody(chunk.map(entry => entry.history)),
+      gzip: false,
+      timeoutMs,
+    });
+    await apiRequest('/reading/bookapi/read_progress/upload/v1/', {}, {
+      payload: JSON.stringify({ books: chunk.map(entry => entry.book), write_mode: 1 }),
+      gzip: false,
+      timeoutMs,
+    });
+  }
+
   async function reportProgress(item, { timeoutMs = REQUEST_TIMEOUT } = {}) {
     if (!loggedIn()) return { success: false, need_login: true, error: '请先扫码登录红果账号' };
     const book = buildProgressBookEntry(item);
-    if (!book) {
+    const historyEntry = buildHistoryUpdateEntry(item);
+    if (!book || !historyEntry) {
       return { success: false, error: '播放上报参数无效' };
     }
     try {
-      await apiRequest('/reading/bookapi/read_progress/upload/v1/', {}, {
-        payload: JSON.stringify({ books: [book], write_mode: 1 }),
-        gzip: false,
-        timeoutMs,
-      });
+      await uploadSyncChunk([{ book, history: historyEntry }], timeoutMs);
+      logger.info('Account', `单条观看历史与进度上报成功: series_id=${book.book_id}, ep=${book.vid_index}`);
       return { success: true, error: '' };
     } catch (error) {
       logger.warn('Account', `播放进度上报失败: ${safeMessage(error)}`);
@@ -664,7 +765,8 @@ function createAccountService(options = {}) {
     const normalized = [];
     for (const item of Array.isArray(items) ? items : []) {
       const book = buildProgressBookEntry(item);
-      if (book) normalized.push({ raw: item, book });
+      const historyEntry = buildHistoryUpdateEntry(item);
+      if (book && historyEntry) normalized.push({ raw: item, book, history: historyEntry });
     }
     const uploaded = [];
     const failed = [];
@@ -672,11 +774,7 @@ function createAccountService(options = {}) {
     for (let i = 0; i < normalized.length; i += batchSize) {
       const chunk = normalized.slice(i, i + batchSize);
       try {
-        await apiRequest('/reading/bookapi/read_progress/upload/v1/', {}, {
-          payload: JSON.stringify({ books: chunk.map(entry => entry.book), write_mode: 1 }),
-          gzip: false,
-          timeoutMs,
-        });
+        await uploadSyncChunk(chunk, timeoutMs);
         for (const entry of chunk) uploaded.push(entry.raw);
       } catch (error) {
         logger.warn('Account', `批量播放进度上报失败: ${safeMessage(error)}`);
@@ -687,6 +785,9 @@ function createAccountService(options = {}) {
           break;
         }
       }
+    }
+    if (normalized.length > 0) {
+      logger.info('Account', `批量观看历史与进度双写完成: total=${normalized.length}, uploaded=${uploaded.length}, failed=${failed.length}`);
     }
     return {
       success: failed.length === 0 && !authFailed,
@@ -737,6 +838,8 @@ module.exports = {
   isWebHost,
   normalizeCover,
   buildProgressBookEntry,
+  buildHistoryUpdateEntry,
+  serializeHistoryUpdateBody,
   WEB_BASE,
   WEB_QUERY,
   API_HOST,

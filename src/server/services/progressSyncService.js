@@ -255,7 +255,13 @@ function createProgressSyncService(options = {}) {
           });
         }
         if (isValidUploadTarget(merged)) {
-          toPush.push(merged);
+          const alreadySyncedOnlyLocal = Boolean(
+            !cloud &&
+            local &&
+            local.sync_pending === false &&
+            (Number(local.synced_at) || 0) >= (Number(local.updated_at) || 0)
+          );
+          toPush.push({ ...merged, _alreadySyncedOnlyLocal: alreadySyncedOnlyLocal });
         } else if (local) {
           skippedNoVid++;
         }
@@ -284,6 +290,7 @@ function createProgressSyncService(options = {}) {
     const pendingItems = [];
     const regularItems = [];
     for (const item of toPush) {
+      if (item._alreadySyncedOnlyLocal) continue;
       if (item.sync_pending === true) pendingItems.push(item);
       else regularItems.push(item);
     }
@@ -345,6 +352,7 @@ function createProgressSyncService(options = {}) {
         at: now(),
       };
       lastNotice = `已合并 ${pullResult.mergedCount} 部云端记录，上传 ${uploadedCount} 部本地进度`;
+      logger.info('ProgressSync', `双向同步完成: mode=${mode}, pulled=${pullResult.mergedCount}, pushed=${uploadedCount}, failed=${failedCount}, need_relogin=${needRelogin}`);
 
       return {
         success: !needRelogin && failedCount === 0,

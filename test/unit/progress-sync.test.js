@@ -136,7 +136,18 @@ test('syncBidirectional merges cloud updates, caps initial auto push at 20 items
   assert.equal(store.getSeriesProgress(makeSeriesId(1)).episode_index, 15);
   assert.equal(store.getSeriesProgress(makeSeriesId(200)).episode_index, 7);
 
-  // full_push 推送剩余未同步条目
+  // 第二次 manual 把剩余 4 条从未同步过的老记录补齐，第三次 manual 则不再重复推送（0 条）
+  uploaded.length = 0;
+  const resRemainder = await sync.syncBidirectional({ mode: 'manual', pushLimit: 20 });
+  assert.equal(resRemainder.success, true);
+  assert.equal(uploaded.length, 4);
+
+  uploaded.length = 0;
+  const resRepeat = await sync.syncBidirectional({ mode: 'manual', pushLimit: 20 });
+  assert.equal(resRepeat.success, true);
+  assert.equal(uploaded.length, 0);
+
+  // full_push 推送全部本地领先/未在云端窗口的条目
   uploaded.length = 0;
   const res2 = await sync.syncBidirectional({ mode: 'full_push' });
   assert.equal(res2.success, true);
