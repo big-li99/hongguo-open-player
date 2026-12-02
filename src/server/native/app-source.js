@@ -8,7 +8,7 @@
 const crypto = require('node:crypto');
 const { gzipSync } = require('node:zlib');
 const logger = require('../services/logger');
-const { getPlaybackDevice } = require('./playback-device');
+const { getPlaybackDevice, DEFAULT_VERIFIED_DEVICE } = require('./playback-device');
 const { deviceKey } = require('./device-session');
 const sm3 = require('./sm3');
 const { PlayerSigner } = require('./argus');
@@ -54,6 +54,12 @@ const SHORTPLAY_APIS = [
 ];
 const V5_SINGLE_APIS = [
     'https://reading.snssdk.com/novel/player/video_model/v1/',
+    'https://is.snssdk.com/novel/player/video_model/v1/',
+    'https://api5-normal-lq.fqnovel.com/novel/player/video_model/v1/',
+    'https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/',
+    'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_model/v1/',
+    'https://api5-normal-hl.fqnovel.com/novel/player/video_model/v1/',
+    'https://api5-normal-lf.fqnovel.com/novel/player/video_model/v1/',
 ];
 // hongguoTV 0.16.10 (#75): when every POST player route answers with an empty
 // body, the signed GET video_tab endpoint can still serve the playback model.
@@ -734,21 +740,30 @@ function buildPlaybackSteps(devKey) {
         ];
     }
     if (pref?.kind === 'single') {
+        const restSingle = V5_SINGLE_APIS.filter(api => api !== pref.apiBase).map(apiBase => ({ kind: 'single', apiBase }));
         return [
             { kind: 'single', apiBase: pref.apiBase },
-            ...buildPlaybackSteps(null),
+            ...restSingle,
+            ...VIDEO_APIS.map(apiBase => ({ kind: 'multi', apiBase })),
+            ...SHORTPLAY_APIS.map(apiBase => ({ kind: 'shortplay', apiBase })),
         ];
     }
     if (pref?.kind === 'shortplay') {
         const restShortplay = SHORTPLAY_APIS.filter(api => api !== pref.apiBase).map(apiBase => ({ kind: 'shortplay', apiBase }));
         const multiSteps = VIDEO_APIS.map(apiBase => ({ kind: 'multi', apiBase }));
-        return [{ kind: 'shortplay', apiBase: pref.apiBase }, ...multiSteps, ...restShortplay];
+        return [
+            { kind: 'shortplay', apiBase: pref.apiBase },
+            ...multiSteps,
+            ...V5_SINGLE_APIS.map(apiBase => ({ kind: 'single', apiBase })),
+            ...restShortplay,
+        ];
     }
     const orderedMulti = pref?.kind === 'multi' && VIDEO_APIS.includes(pref.apiBase)
         ? [pref.apiBase, ...VIDEO_APIS.filter(api => api !== pref.apiBase)]
         : VIDEO_APIS;
     return [
         ...orderedMulti.map(apiBase => ({ kind: 'multi', apiBase })),
+        ...V5_SINGLE_APIS.map(apiBase => ({ kind: 'single', apiBase })),
         ...SHORTPLAY_APIS.map(apiBase => ({ kind: 'shortplay', apiBase })),
     ];
 }
@@ -781,6 +796,7 @@ async function runPlaybackSteps(steps, vid, payload, device, execRequestJson, de
     let allEmpty = true;
     let skipRemainingMulti = false;
     let loggedMultiRetry = false;
+    let loggedSingleFallback = false;
     let loggedShortplay = false;
 
     for (let i = 0; i < steps.length; i++) {
@@ -860,6 +876,9 @@ async function runPlaybackSteps(steps, vid, payload, device, execRequestJson, de
             if (nextStep?.kind === 'multi' && err.code === 'EMPTY_RESPONSE' && !loggedMultiRetry) {
                 loggedMultiRetry = true;
                 logger.warn('AppSource', '播放接口返回空响应，尝试备用接口重试...');
+            } else if (nextStep?.kind === 'single' && !loggedSingleFallback) {
+                loggedSingleFallback = true;
+                logger.warn('AppSource', '多集预加载接口返回空响应，降级尝试 v5 单集多集群通道...');
             } else if (nextStep?.kind === 'shortplay' && !loggedShortplay) {
                 loggedShortplay = true;
                 logger.warn('AppSource', '红果接口受阻，降级至番茄小说短剧备用通道...');
@@ -931,22 +950,48 @@ async function resolveUpstreamEntry(vid, batch, refresh, callerSignal) {
             logger.info('AppSource', `新设备刚完成注册可能仍在跨集群同步中，等待 ${FRESH_DEVICE_RETRY_DELAY_MS}ms 后重试播放通道...`);
             await sleepWithSignal(FRESH_DEVICE_RETRY_DELAY_MS, internalSignal);
             const retrySteps = [
+                { kind: 'single', apiBase: V5_SINGLE_APIS[0] },
+                { kind: 'single', apiBase: V5_SINGLE_APIS[1] },
+                { kind: 'single', apiBase: V5_SINGLE_APIS[2] },
+                { kind: 'single', apiBase: V5_SINGLE_APIS[3] },
                 { kind: 'multi', apiBase: 'https://api5-normal-lq.fqnovel.com/novel/player/multi_video_model/preload/v1' },
                 { kind: 'multi', apiBase: VIDEO_API },
-                { kind: 'shortplay', apiBase: SHORTPLAY_API },
-                { kind: 'shortplay', apiBase: 'https://api5-normal-lq.fqnovel.com/novel/player/video_model/v1/' },
             ];
             result = await runPlaybackSteps(retrySteps, vid, payload, device, execRequestJson, deadline, internalSignal);
         }
 
         if (!result.response && (result.allEmpty || result.lastError?.code === 'EMPTY_RESPONSE')) {
-            logger.warn('AppSource', '播放 POST 通道全部返回空响应，降级尝试 v5 单集与 GET video_tab 备用通道...');
+            logger.warn('AppSource', '播放 POST 通道全部返回空响应，降级尝试 GET video_tab 备用通道...');
             result = await runPlaybackSteps(
-                [
-                    ...V5_SINGLE_APIS.map(apiBase => ({ kind: 'single', apiBase })),
-                    ...TAB_APIS.map(apiBase => ({ kind: 'tab', apiBase })),
-                ],
+                TAB_APIS.map(apiBase => ({ kind: 'tab', apiBase })),
                 vid, payload, device, execRequestJson, deadline, internalSignal);
+        }
+
+        if (!result.response && result.allEmpty
+            && device?.device_id !== DEFAULT_VERIFIED_DEVICE.device_id
+            && (deadline - Date.now() > 1000)) {
+            logger.warn('AppSource', `当前设备 (device_id=${device?.device_id || ''}) 全部播放通道返回空响应，尝试降级基准播放设备恢复...`);
+            const fallbackSteps = [
+                { kind: 'multi', apiBase: VIDEO_API },
+                { kind: 'single', apiBase: V5_SINGLE_APIS[0] },
+                { kind: 'single', apiBase: V5_SINGLE_APIS[1] },
+            ];
+            const fallbackResult = await runPlaybackSteps(fallbackSteps, vid, payload, DEFAULT_VERIFIED_DEVICE, execRequestJson, deadline, internalSignal);
+            if (fallbackResult.response) {
+                const current = getPlaybackDevice.getCurrentDevice?.();
+                if (!getPlaybackDevice.getCurrentDevice
+                    || (current && current.device_id === device?.device_id
+                        && current.iid === device?.iid && current.cdid === device?.cdid)) {
+                    getPlaybackDevice.fallbackToDefault();
+                }
+                result = fallbackResult;
+            } else {
+                result = {
+                    response: null,
+                    lastError: fallbackResult.lastError || result.lastError,
+                    allEmpty: result.allEmpty && fallbackResult.allEmpty,
+                };
+            }
         }
 
         if (!result.response && result.allEmpty) {
@@ -1303,4 +1348,4 @@ async function fetchAppSeriesDetail(seriesId, options = {}) {
     throw attempt.lastError || Object.assign(new Error('App 分集列表为空'), { code: 'MISSING_MODEL' });
 }
 
-module.exports = { fetchAppPlayUrl, fetchAppSeriesDetail, detailRequest, parseAppSeriesDetail, DETAIL_APIS, clearEntryCache, isHevcCodec, signedSearchRequest, signedMetadataRequest, signedAccountRequest, ACCOUNT_API_ALLOWLIST, parseSearchInteger, requestJson, playbackRequest, singleVideoModelRequest, shortplayRequest, SEARCH_API, SEARCH_UA };
+module.exports = { fetchAppPlayUrl, fetchAppSeriesDetail, detailRequest, parseAppSeriesDetail, DETAIL_APIS, V5_SINGLE_APIS, clearEntryCache, isHevcCodec, signedSearchRequest, signedMetadataRequest, signedAccountRequest, ACCOUNT_API_ALLOWLIST, parseSearchInteger, requestJson, playbackRequest, singleVideoModelRequest, shortplayRequest, SEARCH_API, SEARCH_UA };

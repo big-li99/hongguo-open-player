@@ -193,8 +193,8 @@ test('fetchAppPlayUrl falls back across multi_video_model clusters before fallin
       return { code: 0, device_id_str: '999', install_id_str: '888' };
     }
     urls.push(url);
-    if (urls.length <= 5) {
-      // All multi_video_model clusters fail with EMPTY_RESPONSE for device 999
+    if (urls.length <= 12) {
+      // All multi_video_model (5) and v5 single (7) clusters fail with EMPTY_RESPONSE for device 999
       throw Object.assign(new Error('App upstream returned empty response'), { code: 'EMPTY_RESPONSE' });
     }
     // Succeeded on shortplay fallback with the same registered device
@@ -209,14 +209,15 @@ test('fetchAppPlayUrl falls back across multi_video_model clusters before fallin
   try {
     const play = await appSource.fetchAppPlayUrl('20002');
     assert.equal(play.url, 'https://qznovelvod.com/video_20002.mp4');
-    assert.equal(urls.length, 6);
+    assert.equal(urls.length, 13);
     assert.ok(urls[0].includes('reading.snssdk.com'));
     assert.ok(urls[1].includes('api5-normal-sinfonlinea.fqnovel.com'));
     assert.ok(urls[2].includes('api5-normal-lq.fqnovel.com'));
     assert.ok(urls[3].includes('is.snssdk.com'));
     assert.ok(urls[4].includes('api5-normal-hl.fqnovel.com'));
-    assert.ok(urls[5].includes('api3-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/'));
-    assert.ok(urls[5].includes('device_id=999'), 'Fallback request should use the same active device');
+    assert.ok(urls[5].includes('reading.snssdk.com/novel/player/video_model/v1/'));
+    assert.ok(urls[12].includes('api3-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/'));
+    assert.ok(urls[12].includes('device_id=999'), 'Fallback request should use the same active device');
   } finally {
     appSource.requestJson = originalRequest;
     appSource.clearEntryCache();
@@ -388,12 +389,12 @@ test('fetchAppPlayUrl retries across alternative shortplay cluster hosts when pr
   appSource.clearEntryCache();
   const urls = [];
 
-  appSource.requestJson = async (url) => {
+  appSource.requestJson = async (url, options) => {
     if (url.includes('register')) {
       return { code: 0, device_id_str: '999', install_id_str: '888' };
     }
     urls.push(url);
-    if (url.includes('api5-normal-lq.fqnovel.com/novel/player/video_model/v1/')) {
+    if (url.includes('api5-normal-lq.fqnovel.com/novel/player/video_model/v1/') && !options?.headers?.['x-medusa']) {
       return { code: 0, data: { '40005': mockEntry('40005') } };
     }
     throw Object.assign(new Error('App upstream returned empty response'), { code: 'EMPTY_RESPONSE' });
@@ -402,9 +403,9 @@ test('fetchAppPlayUrl retries across alternative shortplay cluster hosts when pr
   try {
     const play = await appSource.fetchAppPlayUrl('40005');
     assert.equal(play.url, 'https://qznovelvod.com/video_40005.mp4');
-    assert.equal(urls.length, 7);
-    assert.ok(urls[5].includes('api3-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/'));
-    assert.ok(urls[6].includes('api5-normal-lq.fqnovel.com/novel/player/video_model/v1/'));
+    assert.equal(urls.length, 14);
+    assert.ok(urls[12].includes('api3-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/'));
+    assert.ok(urls[13].includes('api5-normal-lq.fqnovel.com/novel/player/video_model/v1/'));
   } finally {
     appSource.requestJson = originalRequest;
     appSource.clearEntryCache();
@@ -461,8 +462,8 @@ test('fetchAppPlayUrl retries once after brief sync delay when a freshly registe
       return { code: 0, device_id_str: '999001', install_id_str: '888001' };
     }
     playCalls++;
-    // First 8 calls cover 5 multi_video_model + 3 shortplay; succeed on the 9th call (post-sync retry)
-    if (playCalls <= 8) {
+    // First 15 calls cover 5 multi_video_model + 7 v5 single + 3 shortplay; succeed on the 16th call (post-sync retry)
+    if (playCalls <= 15) {
       throw Object.assign(new Error('App upstream returned empty response'), { code: 'EMPTY_RESPONSE' });
     }
     return { code: 0, data: { '40007': mockEntry('40007') } };
@@ -471,7 +472,7 @@ test('fetchAppPlayUrl retries once after brief sync delay when a freshly registe
   try {
     const play = await appSource.fetchAppPlayUrl('40007');
     assert.equal(play.url, 'https://qznovelvod.com/video_40007.mp4');
-    assert.equal(playCalls, 9);
+    assert.equal(playCalls, 16);
   } finally {
     appSource.requestJson = originalRequest;
     appSource.clearEntryCache();
@@ -500,9 +501,9 @@ test('fetchAppPlayUrl falls back to the GET video_tab channel when every POST pl
   try {
     const play = await appSource.fetchAppPlayUrl('40008');
     assert.equal(play.url, 'https://qznovelvod.com/video_40008.mp4');
-    // First round (5 multi + 3 shortplay), fresh-device sync retry (4), v5 single (1), then the tab ladder
-    assert.equal(calls.length, 14);
-    const singleCall = calls[12];
+    // First round (5 multi + 7 v5 single + 3 shortplay), fresh-device sync retry (6), then the tab ladder
+    assert.equal(calls.length, 22);
+    const singleCall = calls[5];
     const singleUrl = new URL(singleCall.url);
     assert.equal(singleUrl.hostname, 'reading.snssdk.com');
     assert.equal(singleUrl.pathname, '/novel/player/video_model/v1/');
@@ -513,7 +514,7 @@ test('fetchAppPlayUrl falls back to the GET video_tab channel when every POST pl
     assert.equal(singleBody.video_id, '40008');
     assert.equal(singleBody.biz_param.device_level, 1);
 
-    const tabCall = calls[13];
+    const tabCall = calls[21];
     const tabUrl = new URL(tabCall.url);
     assert.ok(tabCall.url.includes('/reading/bookapi/video_tab/multi_video_model/v1/'));
     assert.equal(tabUrl.searchParams.get('device_id'), '999002');
@@ -611,7 +612,7 @@ test('fetchAppPlayUrl remembers a working video_tab route and tries it first for
 });
 
 test('fetchAppPlayUrl enters a cooldown after every channel returns EMPTY_RESPONSE, and clears it on recovery', async () => {
-  const { getPlaybackDevice } = require('../../src/server/native/playback-device');
+  const { getPlaybackDevice, DEFAULT_VERIFIED_DEVICE } = require('../../src/server/native/playback-device');
   const originalRequest = appSource.requestJson;
   appSource.clearEntryCache();
   getPlaybackDevice.reset();
@@ -626,8 +627,10 @@ test('fetchAppPlayUrl enters a cooldown after every channel returns EMPTY_RESPON
   };
 
   try {
-    // First attempt walks the full ladder (POST + tab) and fails everywhere.
+    // First attempt walks the full ladder (POST + tab + default device probe) and fails everywhere.
     await assert.rejects(appSource.fetchAppPlayUrl('40011'), { code: 'EMPTY_RESPONSE' });
+    assert.notEqual(getPlaybackDevice.getCurrentDevice()?.device_id, DEFAULT_VERIFIED_DEVICE.device_id,
+      'must not switch to DEFAULT_VERIFIED_DEVICE when default device probe also returns EMPTY_RESPONSE');
     const fullLadderCalls = upstreamCalls;
     assert.ok(fullLadderCalls > 10, 'the first attempt should try every channel');
 
@@ -693,10 +696,10 @@ test('fetchAppPlayUrl recovers via v5 single-episode video_model/v1, validates v
   try {
     const first = await appSource.fetchAppPlayUrl('40012');
     assert.equal(first.url, 'https://qznovelvod.com/video_40012.mp4');
-    // 5 multi + 3 shortplay + 4 fresh-device sync retry + 1 v5 single
-    assert.equal(calls.length, 13);
-    assert.ok(calls[12].url.includes('/novel/player/video_model/v1/'));
-    assert.ok(calls[12].options.headers['x-medusa']);
+    // 5 multi + 1st v5 single
+    assert.equal(calls.length, 6);
+    assert.ok(calls[5].url.includes('/novel/player/video_model/v1/'));
+    assert.ok(calls[5].options.headers['x-medusa']);
 
     // Sticky single route should be tried first on the next episode without walking the failing ladder
     calls.length = 0;
@@ -717,6 +720,118 @@ test('fetchAppPlayUrl recovers via v5 single-episode video_model/v1, validates v
     assert.ok(calls.some(call => call.url.includes('video_tab')), 'mismatched single response should fall through to video_tab');
     assert.ok(!calls.some(call => call.url.includes('video_model/v1/') && !call.options.headers['x-medusa'] && calls.indexOf(call) === 1),
       'rejected single step must not fall through directly into legacy shortplayRequest');
+  } finally {
+    appSource.requestJson = originalRequest;
+    appSource.clearEntryCache();
+    getPlaybackDevice.reset();
+  }
+});
+
+test('fetchAppPlayUrl fails over across sibling v5 single-episode clusters when reading.snssdk.com returns EMPTY_RESPONSE', async () => {
+  const { getPlaybackDevice } = require('../../src/server/native/playback-device');
+  const originalRequest = appSource.requestJson;
+  appSource.clearEntryCache();
+  getPlaybackDevice.reset();
+  const calls = [];
+  let currentVid = '40015';
+  let isClusterDown = false;
+
+  appSource.requestJson = async (url, options) => {
+    if (url.includes('register')) {
+      return { code: 0, device_id_str: '999007', install_id_str: '888007' };
+    }
+    calls.push({ url, options });
+    const parsedUrl = new URL(url);
+    const isV5Single = parsedUrl.pathname === '/novel/player/video_model/v1/' && Boolean(options?.headers?.['x-medusa']);
+    if (isV5Single && parsedUrl.hostname === 'is.snssdk.com' && !isClusterDown) {
+      return { code: 0, data: { video_id: currentVid, video_model: mockEntry(currentVid).video_model } };
+    }
+    if (isV5Single && parsedUrl.hostname === 'api5-normal-lq.fqnovel.com' && isClusterDown) {
+      return { code: 0, data: { video_id: currentVid, video_model: mockEntry(currentVid).video_model } };
+    }
+    throw Object.assign(new Error('App upstream returned empty response'), { code: 'EMPTY_RESPONSE' });
+  };
+
+  try {
+    // 1. Cold start: multi_video_model fails, reading v5 single fails, recovers on is.snssdk.com v5 single
+    const first = await appSource.fetchAppPlayUrl('40015');
+    assert.equal(first.url, 'https://qznovelvod.com/video_40015.mp4');
+    const lastCall1 = calls[calls.length - 1];
+    assert.equal(new URL(lastCall1.url).hostname, 'is.snssdk.com');
+    assert.equal(new URL(lastCall1.url).pathname, '/novel/player/video_model/v1/');
+    assert.ok(lastCall1.options.headers['x-medusa']);
+
+    // 2. Sticky single route reuses is.snssdk.com in a single request
+    calls.length = 0;
+    currentVid = '40016';
+    const second = await appSource.fetchAppPlayUrl('40016');
+    assert.equal(second.url, 'https://qznovelvod.com/video_40016.mp4');
+    assert.equal(calls.length, 1);
+    assert.equal(new URL(calls[0].url).hostname, 'is.snssdk.com');
+    assert.ok(calls[0].options.headers['x-medusa']);
+
+    // 3. When sticky is.snssdk.com later fails with EMPTY_RESPONSE, fail over directly to sibling v5 single hosts
+    calls.length = 0;
+    currentVid = '40017';
+    isClusterDown = true;
+    const third = await appSource.fetchAppPlayUrl('40017');
+    assert.equal(third.url, 'https://qznovelvod.com/video_40017.mp4');
+    assert.ok(calls.every(call => new URL(call.url).pathname === '/novel/player/video_model/v1/' && Boolean(call.options.headers['x-medusa'])),
+      'sticky single failover should try sibling v5 single hosts without hitting multi_video_model or legacy shortplay');
+    assert.equal(new URL(calls[calls.length - 1].url).hostname, 'api5-normal-lq.fqnovel.com');
+
+    // Sticky preference should update to api5-normal-lq.fqnovel.com
+    calls.length = 0;
+    currentVid = '40018';
+    const fourth = await appSource.fetchAppPlayUrl('40018');
+    assert.equal(fourth.url, 'https://qznovelvod.com/video_40018.mp4');
+    assert.equal(calls.length, 1);
+    assert.equal(new URL(calls[0].url).hostname, 'api5-normal-lq.fqnovel.com');
+  } finally {
+    appSource.requestJson = originalRequest;
+    appSource.clearEntryCache();
+    getPlaybackDevice.reset();
+  }
+});
+
+test('fetchAppPlayUrl falls back to DEFAULT_VERIFIED_DEVICE when active device gets EMPTY_RESPONSE on all routes', async () => {
+  const { getPlaybackDevice, DEFAULT_VERIFIED_DEVICE } = require('../../src/server/native/playback-device');
+  const originalRequest = appSource.requestJson;
+  appSource.clearEntryCache();
+  getPlaybackDevice.reset();
+  const calls = [];
+  let currentVid = '40019';
+
+  appSource.requestJson = async (url, options) => {
+    if (url.includes('register')) {
+      return { code: 0, device_id_str: '999008', install_id_str: '888008' };
+    }
+    const parsedUrl = new URL(url);
+    const deviceId = parsedUrl.searchParams.get('device_id');
+    calls.push({ url, options, deviceId });
+    if (deviceId === DEFAULT_VERIFIED_DEVICE.device_id
+        && parsedUrl.pathname === '/novel/player/multi_video_model/preload/v1') {
+      return { code: 0, data: { [currentVid]: mockEntry(currentVid) } };
+    }
+    const active = getPlaybackDevice.matchRequest(url);
+    if (active) getPlaybackDevice.recordResponse(active, url, {}, 'EMPTY_RESPONSE');
+    throw Object.assign(new Error('App upstream returned empty response'), { code: 'EMPTY_RESPONSE' });
+  };
+
+  try {
+    const first = await appSource.fetchAppPlayUrl('40019');
+    assert.equal(first.url, 'https://qznovelvod.com/video_40019.mp4');
+    assert.equal(getPlaybackDevice.getCurrentDevice()?.device_id, DEFAULT_VERIFIED_DEVICE.device_id);
+    assert.equal(calls[calls.length - 1].deviceId, DEFAULT_VERIFIED_DEVICE.device_id);
+
+    // Subsequent episode immediately uses DEFAULT_VERIFIED_DEVICE on multi_video_model/preload/v1 in 1 request
+    calls.length = 0;
+    currentVid = '40020';
+    const second = await appSource.fetchAppPlayUrl('40020');
+    assert.equal(second.url, 'https://qznovelvod.com/video_40020.mp4');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].deviceId, DEFAULT_VERIFIED_DEVICE.device_id);
+    assert.equal(new URL(calls[0].url).pathname, '/novel/player/multi_video_model/preload/v1');
   } finally {
     appSource.requestJson = originalRequest;
     appSource.clearEntryCache();
