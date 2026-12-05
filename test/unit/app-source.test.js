@@ -103,13 +103,13 @@ test('fetchAppPlayUrl batches nextVids and caches returned models in entryCache'
     const parsedUrl = new URL(url);
     assert.equal(parsedUrl.pathname, '/novel/player/multi_video_model/preload/v1');
     assert.equal(parsedUrl.searchParams.get('aid'), '8662');
-    assert.equal(parsedUrl.searchParams.get('version_code'), '74532');
-    assert.equal(parsedUrl.searchParams.get('version_name'), '7.4.5.32');
+    assert.equal(parsedUrl.searchParams.get('version_code'), '74732');
+    assert.equal(parsedUrl.searchParams.get('version_name'), '7.4.7.32');
     assert.equal(parsedUrl.searchParams.get('device_type'), '25053RT47C');
     assert.equal(parsedUrl.searchParams.get('channel'), 'update_64');
     assert.equal(parsedUrl.searchParams.get('os_version'), '16');
     assert.equal(parsedUrl.searchParams.has('ts'), false);
-    assert.ok(options.headers['User-Agent'].includes('74532'));
+    assert.ok(options.headers['User-Agent'].includes('74732'));
     assert.ok(options.headers['User-Agent'].includes('25053RT47C'));
     const body = JSON.parse(gunzipSync(options.data));
     assert.equal(body.dr_scene, 'preload');
@@ -519,7 +519,7 @@ test('fetchAppPlayUrl falls back to the GET video_tab channel when every POST pl
     assert.ok(tabCall.url.includes('/reading/bookapi/video_tab/multi_video_model/v1/'));
     assert.equal(tabUrl.searchParams.get('device_id'), '999002');
     assert.equal(tabUrl.searchParams.get('video_id'), '40008');
-    assert.equal(tabUrl.searchParams.get('version_code'), '74532');
+    assert.equal(tabUrl.searchParams.get('version_code'), '74732');
     assert.equal(tabUrl.searchParams.get('device_type'), '25053RT47C');
     assert.equal(tabCall.options.method, 'GET');
     assert.ok(tabCall.options.headers['x-khronos']);
@@ -855,8 +855,8 @@ test('fetchAppSeriesDetail sends v5-signed detail request, normalizes HEIC image
     const parsedUrl = new URL(url);
     assert.equal(parsedUrl.pathname, '/novel/player/multi_video_detail/preload/v1');
     assert.equal(parsedUrl.searchParams.get('aid'), '8662');
-    assert.equal(parsedUrl.searchParams.get('version_code'), '74532');
-    assert.equal(parsedUrl.searchParams.get('version_name'), '7.4.5.32');
+    assert.equal(parsedUrl.searchParams.get('version_code'), '74732');
+    assert.equal(parsedUrl.searchParams.get('version_name'), '7.4.7.32');
     assert.equal(parsedUrl.searchParams.get('device_type'), '25053RT47C');
     assert.equal(options.headers['Content-Encoding'], 'gzip');
     assert.ok(options.headers['x-khronos']);

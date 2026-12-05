@@ -70,13 +70,13 @@ const TAB_APIS = [
 ];
 const SEARCH_API = 'https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v';
 const VIDEO_UA = 'com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)';
-const PLAYBACK_UA = 'com.phoenix.read/74532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)';
-// v5 playback uses the verified 7.4.5.32 Android 16 (25053RT47C) profile (see hongguoTV MobilePlayback.kt).
+const PLAYBACK_UA = 'com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)';
+// v5 playback uses the verified 7.4.7.32 Android 16 (25053RT47C) profile (see hongguoTV MobilePlayback.kt).
 const V5_PLAYBACK_UA = PLAYBACK_UA;
 const V5_PLAYBACK_QUERY = {
     aid: '8662', app_name: 'novelread',
-    version_code: '74532', version_name: '7.4.5.32',
-    update_version_code: '74532', manifest_version_code: '74532',
+    version_code: '74732', version_name: '7.4.7.32',
+    update_version_code: '74732', manifest_version_code: '74732',
     os: 'android', ssmix: 'a',
     channel: 'update_64', device_platform: 'android',
     device_type: '25053RT47C', device_brand: 'Redmi',
@@ -264,7 +264,7 @@ function shortplayRequest(vid, identity, apiBase = SHORTPLAY_API) {
     return { url, body, headers };
 }
 
-// GET video_tab uses the same registered identity and verified 7.4.5.32 playback profile.
+// GET video_tab uses the same registered identity and verified 7.4.7.32 playback profile.
 function tabVideoModelRequest(vid, identity, apiBase = TAB_APIS[0]) {
     const values = {
         ...V5_PLAYBACK_QUERY,

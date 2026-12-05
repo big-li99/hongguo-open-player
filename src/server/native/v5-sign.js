@@ -37,9 +37,9 @@ function upperHex(data) { return data.toString('hex').toUpperCase(); }
 // ---------- V5Constants.kt ----------
 const V5_MAGIC = Buffer.from('2d4b4fca49750d433fb5ae2c226dcc56', 'hex');
 const V5_LICENSE = '646637794';
-// Wire field 21 from verified 7.4.5.32 App/SDK requests (hongguoTV #107).
-// Same-request A/B: 377 returns HTTP 200/0B; 312 restores playback models.
-const V5_FIELD_21 = 312;
+// Wire field 21 from verified 7.4.7.32 network requests (zigzag 738, hongguoTV #179).
+// Legacy 312 triggers HTTP 200/0B EMPTY_RESPONSE on fresh anonymous sessions.
+const V5_FIELD_21 = 369;
 const V5_SIGN_KEY = Buffer.from(
     'b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d', 'hex');
 const V5_SBOX = Buffer.from(
@@ -270,7 +270,9 @@ function medusaV5(queryString, body, ts, values, options = {}) {
     const query = sm3(Buffer.from(queryString, 'utf8'));
     const digest = body != null ? md5(body) : Buffer.alloc(16);
     const f13 = hashF13V5(query, digest, ts);
-    const flags = Buffer.from('4480000000000000', 'hex');
+    // 7.4.7.32 uses all-zero 8-byte flags in both protobuf field 10 and the outer envelope;
+    // the legacy 4480000000000000 value triggers HTTP 200/0B EMPTY_RESPONSE (hongguoTV #179).
+    const flags = Buffer.alloc(8);
     const version = values.version_name;
     const brand = values.device_brand || 'HONOR';
     const type = values.device_type;

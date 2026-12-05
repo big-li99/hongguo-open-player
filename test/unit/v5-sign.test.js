@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const {
-    hashF13V5, AesV3V5, branchV5, signPlaybackV5, encodeValues, formatDeviceToken,
+    hashF13V5, AesV3V5, branchV5, signPlaybackV5, encodeValues, formatDeviceToken, V5_FIELD_21,
 } = require('../../src/server/native/v5-sign');
 
 const hex = value => Buffer.from(value, 'hex');
@@ -35,10 +35,11 @@ test('v5 hashF13 matches independent SDK digest vectors across timestamp rotatio
 });
 
 test('v5 playback signing searches only _rticket and binds compressed body and identity', () => {
+    assert.equal(V5_FIELD_21, 369);
     const body = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02, 0x03, 0x04]);
     const values = {
-        aid: '8662', app_name: 'novelread', version_code: '74532', version_name: '7.4.5.32',
-        update_version_code: '74532', manifest_version_code: '74532', os: 'android', ssmix: 'a',
+        aid: '8662', app_name: 'novelread', version_code: '74732', version_name: '7.4.7.32',
+        update_version_code: '74732', manifest_version_code: '74732', os: 'android', ssmix: 'a',
         channel: 'update_64', device_platform: 'android', device_type: '25053RT47C',
         device_brand: 'Redmi', os_version: '16', os_api: '36', ac: 'wifi', language: 'zh',
         host_abi: 'arm64-v8a', iid: '456', cdid: 'synthetic-cdid', device_id: '123',
@@ -95,9 +96,9 @@ test('formatDeviceToken pads short nonces to 25 chars starting with A and preser
 
 test('v5 empty-body GET signing uses MD5 of empty bytes and omits POST headers', () => {
     const values = {
-        aid: '8662', app_name: 'novelread', version_code: '74532', version_name: '7.4.5.32',
+        aid: '8662', app_name: 'novelread', version_code: '74732', version_name: '7.4.7.32',
         channel: 'update_64', device_platform: 'android', device_type: '25053RT47C',
-        os_version: '16', update_version_code: '74532',
+        os_version: '16', update_version_code: '74732',
         iid: '456', cdid: 'synthetic-cdid', device_id: '123',
     };
     const now = 1800000000000;
@@ -113,5 +114,5 @@ test('v5 signing rejects invalid branch inputs deterministically', () => {
     const body = createHash('md5').update('body').digest();
     // A wrong ts almost never lands on branch 12; hashF13V5 must refuse it.
     assert.throws(() => hashF13V5(query, body, 1800000000), /v5 hash branch unsupported/);
-    assert.equal(typeof encodeValues({ a: '7.4.5.32', b: '~x y' }), 'string');
+    assert.equal(typeof encodeValues({ a: '7.4.7.32', b: '~x y' }), 'string');
 });
