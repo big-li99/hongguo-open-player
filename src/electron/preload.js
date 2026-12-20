@@ -31,5 +31,18 @@ contextBridge.exposeInMainWorld('hongguoDesktop', {
   onMiniVisibility: (callback) => subscribe('mini:visibility', callback),
   onMiniState: (callback) => subscribe('main:mini-state', callback),
   onOpenDrama: (callback) => subscribe('main:open-drama', callback),
-  onMiniClosed: (callback) => subscribe('main:mini-closed', callback)
+  onMiniClosed: (callback) => subscribe('main:mini-closed', callback),
+  // 自动更新 IPC
+  getUpdateState: () => ipcRenderer.invoke('update:get-state'),
+  checkForUpdates: (options) => ipcRenderer.invoke('update:check', options),
+  downloadUpdate: () => ipcRenderer.invoke('update:download'),
+  cancelUpdateDownload: () => ipcRenderer.invoke('update:cancel'),
+  restartToApplyUpdate: () => ipcRenderer.invoke('update:restart'),
+  setAutoCheckUpdates: (enabled) => ipcRenderer.invoke('update:set-auto-check', Boolean(enabled)),
+  skipUpdateVersion: (version) => ipcRenderer.invoke('update:skip-version', version),
+  resetToBundledVersion: () => ipcRenderer.invoke('update:reset-bundled'),
+  dismissUpdateRollback: () => ipcRenderer.invoke('update:dismiss-rollback'),
+  openUpdateReleasePage: () => ipcRenderer.invoke('update:open-release'),
+  onUpdateState: (callback) => subscribe('update:state', callback),
+  onOpenUpdateModal: (callback) => subscribe('update:open-modal', callback)
 });

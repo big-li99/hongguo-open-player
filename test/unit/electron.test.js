@@ -36,7 +36,7 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`desktop lifecycle and
   let starts = 0;
   let lastMenuTemplate = [];
   let openedUrl = null;
-  const context = { console, process: { platform, env: {} }, __dirname: '/repo/src/electron', setTimeout,
+  const context = { console, process: { platform, env: { NODE_ENV: 'test' } }, __dirname: '/repo/src/electron', setTimeout, clearTimeout,
     require(name) {
       if (name === 'electron') return { app, BrowserWindow: Window,
         ipcMain: {
@@ -54,6 +54,8 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`desktop lifecycle and
         dialog: { showErrorBox() {}, showMessageBox: async () => ({ response: 0 }) } };
       if (name === '../server/index.js') return { startServer: async () => { starts++; return { server: { close() {} }, port: 8899 }; } };
       if (name === '../server/services/logger') return require('../../src/server/services/logger');
+      if (name === '../server/services/storeService') return require('../../src/server/services/storeService');
+      if (name === './updater') return require('../../src/electron/updater');
       return require(name);
     } };
   vm.runInNewContext(fs.readFileSync(require.resolve('../../src/electron/main.js'), 'utf8'), context);
@@ -86,6 +88,17 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`desktop lifecycle and
   assert.ok(helpMenu);
   const aboutHelp = helpMenu.submenu.find(i => i.label === '关于 红果开源播放器');
   assert.ok(aboutHelp);
+  const checkUpdateHelp = helpMenu.submenu.find(i => i.label === '检查更新...');
+  assert.ok(checkUpdateHelp);
+  assert.ok(ipcHandlers.has('update:get-state'));
+  assert.ok(ipcHandlers.has('update:check'));
+  assert.ok(ipcHandlers.has('update:download'));
+  assert.ok(ipcHandlers.has('update:restart'));
+  assert.ok(ipcHandlers.has('update:reset-bundled'));
+  const updateStateDenied = await ipcHandlers.get('update:get-state')({ sender: new EventEmitter() });
+  assert.equal(updateStateDenied.ok, false);
+  const updateStateRes = await ipcHandlers.get('update:get-state')({ sender: windows[1].webContents });
+  assert.equal(updateStateRes.ok, true);
   aboutHelp.click();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(openedUrl, 'https://github.com/zfdang/hongguo-open-player');

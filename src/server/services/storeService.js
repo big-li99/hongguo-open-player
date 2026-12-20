@@ -132,6 +132,13 @@ class StoreService {
     if (typeof value.isMuted === 'boolean') valid.isMuted = value.isMuted;
     if (['0.75', '1.0', '1.25', '1.5', '2.0'].includes(value.playbackRate)) valid.playbackRate = value.playbackRate;
     if (['contain', 'cover'].includes(value.fitMode)) valid.fitMode = value.fitMode;
+    if (typeof value.autoCheckUpdates === 'boolean') valid.autoCheckUpdates = value.autoCheckUpdates;
+    if (typeof value.skippedVersion === 'string') {
+      const trimmed = value.skippedVersion.trim();
+      if (trimmed === '' || /^v?\d+\.\d+\.\d+$/.test(trimmed)) {
+        valid.skippedVersion = trimmed.replace(/^v/, '');
+      }
+    }
     return valid;
   }
 

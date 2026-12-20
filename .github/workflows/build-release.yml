@@ -37,6 +37,7 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       raw_version: ${{ steps.version.outputs.raw_version }}
       bump_type: ${{ steps.version.outputs.bump_type }}
+      previous_tag: ${{ steps.version.outputs.previous_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -196,10 +197,51 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-update:
+    name: Build Cross-Platform Update Bundle (app.asar.gz)
+    needs: prep
+    if: ${{ needs.prep.outputs.should_release == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js (22.x)
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Sync package version
+        shell: bash
+        run: |
+          npm version "${{ needs.prep.outputs.raw_version }}" --no-git-tag-version --allow-same-version
+
+      - name: Build hot-update bundle and manifest
+        env:
+          PREVIOUS_TAG: ${{ needs.prep.outputs.previous_tag }}
+          UPDATE_REPO: ${{ github.repository }}
+        run: npm run build:update
+
+      - name: Upload hot-update artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-update
+          path: |
+            dist-electron/*-app.asar.gz
+            dist-electron/update-manifest.json
+          if-no-files-found: error
+          retention-days: 1
+
   release:
     name: Create or Update GitHub Release
-    needs: [prep, build]
-    if: ${{ !cancelled() && needs.prep.result == 'success' && needs.prep.outputs.should_release == 'true' && needs.build.result == 'success' }}
+    needs: [prep, build, build-update]
+    if: ${{ !cancelled() && needs.prep.result == 'success' && needs.prep.outputs.should_release == 'true' && needs.build.result == 'success' && needs.build-update.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository

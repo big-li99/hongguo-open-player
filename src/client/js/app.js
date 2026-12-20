@@ -173,6 +173,76 @@ const app = createApp({
     const seasonsCache = new Map();
     let currentSeasonsRequest = 0;
     const showAppMenu = ref(false);
+    const showUpdateModal = ref(false);
+    const updateBannerDismissed = ref(false);
+    const confirmResetBundled = ref(false);
+    const isDesktopUpdaterAvailable = Boolean(
+      typeof window !== 'undefined' &&
+      !isMiniMode &&
+      window.hongguoDesktop?.getUpdateState
+    );
+    const updateState = ref({
+      status: 'idle',
+      currentVersion: '',
+      bundledVersion: '',
+      isHotUpdated: false,
+      isPackaged: false,
+      rolledBackFrom: null,
+      latestVersion: '',
+      publishedAt: '',
+      releaseNotes: '',
+      releaseUrl: '',
+      downloadSize: 0,
+      asarSize: 0,
+      compatibility: { compatible: true, reasons: [] },
+      progress: { downloadedBytes: 0, totalBytes: 0, percent: 0, speedBps: 0 },
+      sourceLabel: '',
+      downloadedVersion: '',
+      lastCheckedAt: 0,
+      error: '',
+      autoCheckUpdates: true,
+      skippedVersion: '',
+      silentNotice: false,
+      previouslyFailed: false
+    });
+    const hasUpdateBadge = computed(() => {
+      if (!isDesktopUpdaterAvailable) return false;
+      const st = updateState.value;
+      if (st.status === 'downloaded') return true;
+      if ((st.status === 'available' || st.status === 'incompatible') && st.latestVersion) {
+        if (st.skippedVersion && st.skippedVersion === st.latestVersion) return false;
+        if (st.previouslyFailed) return false;
+        return true;
+      }
+      return false;
+    });
+    const updateMenuBadgeText = computed(() => {
+      if (!hasUpdateBadge.value) return '';
+      if (updateState.value.status === 'downloaded') return '待重启';
+      return updateState.value.latestVersion ? `v${updateState.value.latestVersion}` : '新版本';
+    });
+    const showUpdateBanner = computed(() => {
+      if (!isDesktopUpdaterAvailable || showUpdateModal.value || updateBannerDismissed.value) return false;
+      const st = updateState.value;
+      if (st.rolledBackFrom) return true;
+      if (st.status === 'downloaded') return true;
+      if ((st.status === 'available' || st.status === 'incompatible') && st.silentNotice) return true;
+      return false;
+    });
+    const updateStatusLabel = computed(() => {
+      const map = {
+        idle: '准备就绪',
+        checking: '正在检查',
+        available: '发现新版本',
+        incompatible: '需重装整包',
+        'up-to-date': '已是最新',
+        downloading: '下载中',
+        verifying: '校验中',
+        downloaded: '待重启生效',
+        error: '检查异常'
+      };
+      return map[updateState.value.status] || '准备就绪';
+    });
     const currentDeviceId = ref('');
     const isResettingDevice = ref(false);
     const danmakuEnabled = ref(true);
@@ -826,6 +896,174 @@ const app = createApp({
     function openGithubRepo() {
       showAppMenu.value = false;
       window.open('https://github.com/zfdang/hongguo-open-player', '_blank');
+    }
+
+    function formatBytes(bytes) {
+      const num = Number(bytes) || 0;
+      if (num <= 0) return '0 B';
+      if (num < 1024) return `${num} B`;
+      if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+      return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function applyUpdateStateSnapshot(next) {
+      if (!next || typeof next !== 'object') return;
+      const prevVersion = updateState.value.latestVersion;
+      const prevStatus = updateState.value.status;
+      updateState.value = {
+        ...updateState.value,
+        ...next,
+        compatibility: {
+          compatible: next.compatibility?.compatible !== false,
+          reasons: Array.isArray(next.compatibility?.reasons) ? next.compatibility.reasons : []
+        },
+        progress: {
+          downloadedBytes: Number(next.progress?.downloadedBytes) || 0,
+          totalBytes: Number(next.progress?.totalBytes) || 0,
+          percent: Number(next.progress?.percent) || 0,
+          speedBps: Number(next.progress?.speedBps) || 0
+        }
+      };
+      if (next.currentVersion && !appVersion.value) {
+        appVersion.value = next.currentVersion;
+      }
+      if (next.latestVersion && next.latestVersion !== prevVersion && next.silentNotice) {
+        updateBannerDismissed.value = false;
+      }
+      if (next.status === 'downloaded' && prevStatus !== 'downloaded') {
+        updateBannerDismissed.value = false;
+      }
+    }
+
+    async function syncUpdateState() {
+      if (!isDesktopUpdaterAvailable) return;
+      try {
+        const res = await window.hongguoDesktop.getUpdateState();
+        if (res?.ok && res.state) applyUpdateStateSnapshot(res.state);
+      } catch (_) {}
+    }
+
+    async function triggerManualUpdateCheck() {
+      if (!isDesktopUpdaterAvailable) return;
+      try {
+        const res = await window.hongguoDesktop.checkForUpdates({ manual: true });
+        if (res?.ok && res.state) applyUpdateStateSnapshot(res.state);
+      } catch (_) {
+        notify('检查更新失败，请稍后重试');
+      }
+    }
+
+    function openUpdateModal(autoCheck = false) {
+      showAppMenu.value = false;
+      confirmResetBundled.value = false;
+      showUpdateModal.value = true;
+      if (autoCheck && !['downloading', 'verifying', 'downloaded', 'checking'].includes(updateState.value.status)) {
+        triggerManualUpdateCheck();
+      } else {
+        syncUpdateState();
+      }
+    }
+
+    function openUpdateFromAbout() {
+      showAboutModal.value = false;
+      openUpdateModal(true);
+    }
+
+    function closeUpdateModal() {
+      showUpdateModal.value = false;
+      confirmResetBundled.value = false;
+    }
+
+    function dismissUpdateBanner() {
+      updateBannerDismissed.value = true;
+      if (updateState.value.rolledBackFrom) {
+        dismissRollbackNotice();
+      }
+    }
+
+    async function dismissRollbackNotice() {
+      updateBannerDismissed.value = true;
+      if (!isDesktopUpdaterAvailable) return;
+      try {
+        const res = await window.hongguoDesktop.dismissUpdateRollback();
+        if (res?.ok && res.state) applyUpdateStateSnapshot(res.state);
+      } catch (_) {}
+    }
+
+    async function startUpdateDownload() {
+      if (!isDesktopUpdaterAvailable) return;
+      try {
+        const res = await window.hongguoDesktop.downloadUpdate();
+        if (res?.ok && res.state) applyUpdateStateSnapshot(res.state);
+      } catch (_) {
+        notify('启动下载失败，请稍后重试');
+      }
+    }
+
+    async function cancelUpdateDownload() {
+      if (!isDesktopUpdaterAvailable) return;
+      try {
+        const res = await window.hongguoDesktop.cancelUpdateDownload();
+        if (res?.ok && res.state) applyUpdateStateSnapshot(res.state);
+        notify('已取消下载更新');
+      } catch (_) {}
+    }
+
+    async function restartToApplyUpdate() {
+      if (!isDesktopUpdaterAvailable) return;
+      try {
+        const res = await window.hongguoDesktop.restartToApplyUpdate();
+        if (res && !res.ok) {
+          notify(res.error || '当前环境不支持自动重启');
+        }
+      } catch (_) {
+        notify('重启应用失败，请手动重启以完成更新');
+      }
+    }
+
+    async function skipCurrentUpdate() {
+      if (!isDesktopUpdaterAvailable) return;
+      const version = updateState.value.latestVersion;
+      if (!version) return;
+      try {
+        const res = await window.hongguoDesktop.skipUpdateVersion(version);
+        if (res?.ok && res.state) applyUpdateStateSnapshot(res.state);
+        updateBannerDismissed.value = true;
+        closeUpdateModal();
+        notify(`已跳过 v${version}，后续将不再主动提示该版本`);
+      } catch (_) {}
+    }
+
+    async function toggleAutoCheckUpdates(enabled) {
+      if (!isDesktopUpdaterAvailable) return;
+      try {
+        const res = await window.hongguoDesktop.setAutoCheckUpdates(Boolean(enabled));
+        if (res?.ok && res.state) applyUpdateStateSnapshot(res.state);
+      } catch (_) {
+        notify('保存自动检查设置失败');
+      }
+    }
+
+    async function resetToBundledVersion() {
+      if (!isDesktopUpdaterAvailable) return;
+      confirmResetBundled.value = false;
+      try {
+        const res = await window.hongguoDesktop.resetToBundledVersion();
+        if (res && !res.ok) {
+          notify(res.error || '恢复内置版本失败');
+        }
+      } catch (_) {
+        notify('恢复内置版本失败');
+      }
+    }
+
+    async function openUpdateReleasePage() {
+      if (!isDesktopUpdaterAvailable) return;
+      try {
+        await window.hongguoDesktop.openUpdateReleasePage();
+      } catch (_) {
+        notify('无法打开 Release 页面');
+      }
     }
 
     function setControlsHidden(hidden) {
@@ -2629,6 +2867,11 @@ const app = createApp({
           closeAppMenu();
           return;
         }
+        if (showUpdateModal.value) {
+          e.preventDefault();
+          closeUpdateModal();
+          return;
+        }
         if (showAccountModal.value) {
           e.preventDefault();
           closeAccountModal();
@@ -2820,6 +3063,17 @@ const app = createApp({
           // 小窗直接关闭时，把小窗最后的进度同步回主窗口
           hostUnsubscribers.push(window.hongguoDesktop.onMiniClosed?.(handleDramaSync));
           hostUnsubscribers.push(window.hongguoDesktop.onOpenDrama?.(handleDramaSync));
+          if (window.hongguoDesktop.onUpdateState) {
+            hostUnsubscribers.push(window.hongguoDesktop.onUpdateState(applyUpdateStateSnapshot));
+          }
+          if (window.hongguoDesktop.onOpenUpdateModal) {
+            hostUnsubscribers.push(window.hongguoDesktop.onOpenUpdateModal(snapshot => {
+              if (snapshot) applyUpdateStateSnapshot(snapshot);
+              confirmResetBundled.value = false;
+              showUpdateModal.value = true;
+            }));
+          }
+          syncUpdateState();
         }
       }
 
@@ -2986,6 +3240,28 @@ const app = createApp({
       showAppMenu,
       showAboutModal, appVersion,
       showShortcutsModal,
+      showUpdateModal,
+      isDesktopUpdaterAvailable,
+      updateState,
+      hasUpdateBadge,
+      updateMenuBadgeText,
+      showUpdateBanner,
+      updateStatusLabel,
+      confirmResetBundled,
+      formatBytes,
+      openUpdateModal,
+      openUpdateFromAbout,
+      closeUpdateModal,
+      dismissUpdateBanner,
+      dismissRollbackNotice,
+      triggerManualUpdateCheck,
+      startUpdateDownload,
+      cancelUpdateDownload,
+      restartToApplyUpdate,
+      skipCurrentUpdate,
+      toggleAutoCheckUpdates,
+      resetToBundledVersion,
+      openUpdateReleasePage,
       toggleAppMenu,
       closeAppMenu,
       openAboutModal,

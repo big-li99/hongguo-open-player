@@ -73,7 +73,7 @@
         <div class="header-menu-container">
           <button 
             class="header-menu-btn" 
-            :class="{ active: showAppMenu }" 
+            :class="{ active: showAppMenu, 'has-update': hasUpdateBadge }" 
             @click.stop="toggleAppMenu" 
             aria-label="菜单与帮助" 
             title="菜单与帮助"
@@ -83,10 +83,16 @@
               <line x1="3.5" y1="12" x2="20.5" y2="12"></line>
               <line x1="3.5" y1="18" x2="20.5" y2="18"></line>
             </svg>
+            <span v-if="hasUpdateBadge" class="menu-update-dot" aria-hidden="true"></span>
           </button>
 
           <!-- 下拉菜单 -->
           <div v-if="showAppMenu" class="header-dropdown-menu" @click.stop>
+            <button v-if="isDesktopUpdaterAvailable" class="dropdown-item" @click="openUpdateModal(true)">
+              <span class="dropdown-icon">⬆️</span>
+              <span class="dropdown-label">检查更新</span>
+              <span v-if="updateMenuBadgeText" class="dropdown-update-badge">{{ updateMenuBadgeText }}</span>
+            </button>
             <button class="dropdown-item" @click="resetDevice" :disabled="isResettingDevice">
               <span class="dropdown-icon">🔄</span>
               <span class="dropdown-label">{{ isResettingDevice ? '正在生成新设备...' : '生成新的设备ID' }}</span>
@@ -1197,7 +1203,10 @@
             <img class="about-brand-icon" src="/assets/app-icon.png" alt="" width="44" height="44" />
             <div class="about-brand-titles">
               <h3 class="about-title">红果开源播放器</h3>
-              <span class="about-version">{{ appVersion ? 'v' + appVersion + ' · ' : '' }}原生桌面客户端</span>
+              <span class="about-version">
+                {{ appVersion ? 'v' + appVersion + ' · ' : '' }}原生桌面客户端
+                <template v-if="updateState.isHotUpdated && updateState.bundledVersion">（热更 · 内置 v{{ updateState.bundledVersion }}）</template>
+              </span>
             </div>
           </div>
           <button class="modal-close-btn" @click="closeAboutModal" title="关闭 (Esc)">✕</button>
@@ -1234,8 +1243,172 @@
           </div>
         </div>
         <div class="about-modal-footer">
+          <button v-if="isDesktopUpdaterAvailable" class="about-btn github-btn" @click="openUpdateFromAbout">检查更新</button>
           <button class="about-btn github-btn" @click="openGithubRepo">访问 GitHub 主页</button>
           <button class="about-btn confirm-btn" @click="closeAboutModal">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 自动更新轻提示条（不打断观影，支持一键关闭） -->
+    <div v-if="showUpdateBanner && !isMiniMode" class="update-notice-bar" role="status" aria-live="polite">
+      <div class="update-notice-content">
+        <span class="update-notice-icon">{{ updateState.rolledBackFrom ? '🛡️' : (updateState.status === 'downloaded' ? '✅' : '✨') }}</span>
+        <div class="update-notice-text">
+          <template v-if="updateState.rolledBackFrom">
+            <strong>已自动回滚保护</strong>
+            <span>v{{ updateState.rolledBackFrom }} 启动异常，已自动恢复至 v{{ updateState.currentVersion }}</span>
+          </template>
+          <template v-else-if="updateState.status === 'downloaded'">
+            <strong>新版本 v{{ updateState.downloadedVersion || updateState.latestVersion }} 已就绪</strong>
+            <span>重启播放器即可完成更新</span>
+          </template>
+          <template v-else-if="updateState.status === 'incompatible'">
+            <strong>发现新版本 v{{ updateState.latestVersion }}</strong>
+            <span>包含底层组件升级，需前往 Release 下载整包</span>
+          </template>
+          <template v-else>
+            <strong>发现新版本 v{{ updateState.latestVersion }}</strong>
+            <span>{{ updateState.downloadSize ? '增量热更包约 ' + formatBytes(updateState.downloadSize) : '支持秒级轻量热更新' }}</span>
+          </template>
+        </div>
+      </div>
+      <div class="update-notice-actions">
+        <button v-if="updateState.rolledBackFrom" class="update-notice-btn primary" @click="dismissRollbackNotice">知道了</button>
+        <button v-else-if="updateState.status === 'downloaded'" class="update-notice-btn primary" @click="restartToApplyUpdate">立即重启</button>
+        <button v-else class="update-notice-btn primary" @click="openUpdateModal(false)">查看更新</button>
+        <button class="update-notice-close" @click="dismissUpdateBanner" title="关闭提示" aria-label="关闭更新提示">✕</button>
+      </div>
+    </div>
+
+    <!-- 软件更新弹窗 -->
+    <div v-if="showUpdateModal && isDesktopUpdaterAvailable" class="update-modal-overlay" @click.self="closeUpdateModal">
+      <div class="update-modal" role="dialog" aria-modal="true" aria-label="软件更新">
+        <div class="update-modal-header">
+          <div class="update-header-title">
+            <span class="update-header-icon">⬆️</span>
+            <h3>软件更新</h3>
+            <span class="update-status-pill" :class="'status-' + updateState.status">{{ updateStatusLabel }}</span>
+          </div>
+          <button class="modal-close-btn" @click="closeUpdateModal" title="关闭 (Esc)">✕</button>
+        </div>
+
+        <div class="update-modal-body">
+          <div class="update-version-card">
+            <div class="update-version-col">
+              <span class="update-version-label">当前版本</span>
+              <span class="update-version-num">
+                v{{ updateState.currentVersion || appVersion || '1.0.0' }}
+                <em v-if="updateState.isHotUpdated" class="update-hot-tag">热更</em>
+              </span>
+            </div>
+            <span class="update-version-arrow">→</span>
+            <div class="update-version-col">
+              <span class="update-version-label">最新版本</span>
+              <span class="update-version-num is-latest">
+                {{ updateState.latestVersion ? 'v' + updateState.latestVersion : (updateState.status === 'checking' ? '检查中...' : '—') }}
+              </span>
+            </div>
+            <div v-if="updateState.downloadSize > 0 && updateState.latestVersion" class="update-size-meta">
+              <span>增量包 {{ formatBytes(updateState.downloadSize) }}</span>
+              <span v-if="updateState.sourceLabel">· {{ updateState.sourceLabel }}</span>
+            </div>
+          </div>
+
+          <div v-if="updateState.rolledBackFrom" class="update-alert is-warn">
+            <strong>🛡️ 自动回滚通知：</strong>上次热更版本 v{{ updateState.rolledBackFrom }} 启动异常，系统已自动恢复至 v{{ updateState.currentVersion }}。
+          </div>
+
+          <div v-if="updateState.previouslyFailed && updateState.status === 'available'" class="update-alert is-warn">
+            <strong>⚠️ 提示：</strong>该版本（v{{ updateState.latestVersion }}）此前在本机曾发生启动异常并自动回滚，建议谨慎重试或等待后续修复版本。
+          </div>
+
+          <div v-if="updateState.status === 'incompatible'" class="update-alert is-warn">
+            <strong>📦 需要下载完整安装包：</strong>
+            <ul class="update-reason-list">
+              <li v-for="(reason, idx) in updateState.compatibility.reasons" :key="idx">{{ reason }}</li>
+            </ul>
+            <p class="update-alert-sub">为保证解码与运行稳定，请前往 GitHub Release 下载对应平台的新版安装程序覆盖安装（个人观看历史与收藏将完整保留）。</p>
+          </div>
+
+          <div v-if="updateState.status === 'error' && updateState.error" class="update-alert is-error">
+            <strong>❌ 更新异常：</strong>{{ updateState.error }}
+          </div>
+
+          <div v-if="updateState.status === 'downloading' || updateState.status === 'verifying'" class="update-progress-box">
+            <div class="update-progress-head">
+              <span>{{ updateState.status === 'verifying' ? '正在校验 SHA256 与包完整性...' : ('正在下载增量更新包' + (updateState.sourceLabel ? '（' + updateState.sourceLabel + '）' : '')) }}</span>
+              <strong>{{ updateState.progress.percent }}%</strong>
+            </div>
+            <div class="update-progress-track">
+              <div class="update-progress-fill" :class="{ 'is-verifying': updateState.status === 'verifying' }" :style="{ width: updateState.progress.percent + '%' }"></div>
+            </div>
+            <div class="update-progress-meta">
+              <span>{{ formatBytes(updateState.progress.downloadedBytes) }} / {{ formatBytes(updateState.progress.totalBytes || updateState.downloadSize) }}</span>
+              <span v-if="updateState.status === 'downloading' && updateState.progress.speedBps > 0">{{ formatBytes(updateState.progress.speedBps) }}/s</span>
+            </div>
+          </div>
+
+          <div v-if="updateState.status === 'downloaded'" class="update-alert is-success">
+            <strong>✅ v{{ updateState.downloadedVersion || updateState.latestVersion }} 已下载并校验通过</strong>
+            <p class="update-alert-sub">点击「立即重启更新」可立刻体验新版；也可以关闭窗口继续看剧，下次启动时将自动生效。</p>
+          </div>
+
+          <div v-if="updateState.status === 'up-to-date'" class="update-uptodate-box">
+            <span>🎉 当前已是最新版本（v{{ updateState.currentVersion }}）</span>
+          </div>
+
+          <div v-if="updateState.releaseNotes" class="update-notes-section">
+            <div class="update-notes-title">更新内容</div>
+            <div class="update-notes-body">{{ updateState.releaseNotes }}</div>
+          </div>
+
+          <div class="update-prefs-row">
+            <label class="update-toggle-label">
+              <input type="checkbox" :checked="updateState.autoCheckUpdates" @change="toggleAutoCheckUpdates($event.target.checked)" />
+              <span>启动时自动检查更新</span>
+            </label>
+            <div v-if="updateState.isHotUpdated" class="update-reset-group">
+              <button
+                v-if="!confirmResetBundled"
+                type="button"
+                class="update-link-btn is-danger"
+                @click="confirmResetBundled = true"
+              >恢复内置版本 (v{{ updateState.bundledVersion }})</button>
+              <template v-else>
+                <span class="update-reset-tip">确认回退并重启？</span>
+                <button type="button" class="update-link-btn is-danger" @click="resetToBundledVersion">确认回退</button>
+                <button type="button" class="update-link-btn" @click="confirmResetBundled = false">取消</button>
+              </template>
+            </div>
+          </div>
+        </div>
+
+        <div class="update-modal-footer">
+          <template v-if="updateState.status === 'available'">
+            <button class="about-btn github-btn" @click="skipCurrentUpdate">跳过此版本</button>
+            <button class="about-btn confirm-btn" @click="startUpdateDownload">立即下载更新</button>
+          </template>
+          <template v-else-if="updateState.status === 'incompatible'">
+            <button class="about-btn github-btn" @click="skipCurrentUpdate">跳过此版本</button>
+            <button class="about-btn confirm-btn" @click="openUpdateReleasePage">前往 Release 下载整包</button>
+          </template>
+          <template v-else-if="updateState.status === 'downloading'">
+            <button class="about-btn github-btn" @click="cancelUpdateDownload">取消下载</button>
+          </template>
+          <template v-else-if="updateState.status === 'verifying'">
+            <button class="about-btn confirm-btn" disabled>正在校验...</button>
+          </template>
+          <template v-else-if="updateState.status === 'downloaded'">
+            <button class="about-btn github-btn" @click="closeUpdateModal">下次启动生效</button>
+            <button class="about-btn confirm-btn" @click="restartToApplyUpdate">立即重启更新</button>
+          </template>
+          <template v-else>
+            <button class="about-btn github-btn" :disabled="updateState.status === 'checking'" @click="triggerManualUpdateCheck">
+              {{ updateState.status === 'checking' ? '正在检查...' : '重新检查' }}
+            </button>
+            <button class="about-btn confirm-btn" @click="closeUpdateModal">关闭</button>
+          </template>
         </div>
       </div>
     </div>

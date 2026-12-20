@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-const { app, BrowserWindow, Menu, shell, dialog, ipcMain, globalShortcut, screen } = require('electron');
+const electron = require('electron');
+const { app, BrowserWindow, Menu, shell, dialog, ipcMain, globalShortcut, screen } = electron;
 const path = require('path');
+const { AppUpdater } = require('./updater');
 
 // 必须在 app.whenReady 之前注入 Chromium 硬件解码与 macOS VideoToolbox HEVC (H.265) 解码开关
 app.commandLine.appendSwitch('enable-features', 'PlatformHEVCDecoderSupport,PlatformHEVCEncoderSupport');
@@ -25,6 +27,82 @@ let miniProgrammaticResize = 0;
 let serverInstance = null;
 let serverStart = null;
 let windowCreation = null;
+let appUpdater = null;
+let autoCheckScheduled = false;
+let autoCheckTimer = null;
+
+function getRunningAppVersion() {
+  try {
+    const pkg = require('../../package.json');
+    if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
+      return pkg.version.trim();
+    }
+  } catch (_) {}
+  return typeof app.getVersion === 'function' ? app.getVersion() : '1.0.0';
+}
+
+function getAppUpdater() {
+  if (appUpdater) return appUpdater;
+  let logger;
+  try {
+    logger = require('../server/services/logger');
+  } catch (_) {
+    logger = { info() {}, warn() {}, error() {} };
+  }
+  let storeService = null;
+  try {
+    storeService = require('../server/services/storeService');
+  } catch (_) {}
+  appUpdater = new AppUpdater({
+    app,
+    shell,
+    logger,
+    storeService,
+    electronModule: electron,
+    onStateChange: (snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('update:state', snapshot);
+      }
+    }
+  });
+  return appUpdater;
+}
+
+function scheduleAutoUpdateCheck() {
+  if (autoCheckScheduled || process.env.NODE_ENV === 'test') return;
+  autoCheckScheduled = true;
+  autoCheckTimer = setTimeout(() => {
+    autoCheckTimer = null;
+    getAppUpdater().checkForUpdates({ manual: false }).catch(console.error);
+  }, 5000);
+  if (typeof autoCheckTimer?.unref === 'function') autoCheckTimer.unref();
+}
+
+async function openUpdateCheckFromMenu() {
+  try {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      await createWindow();
+    }
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    const updater = getAppUpdater();
+    const sendOpen = () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('update:open-modal', updater.getState());
+      }
+    };
+    if (mainWindow.webContents.isLoading?.()) {
+      mainWindow.webContents.once('did-finish-load', sendOpen);
+    } else {
+      sendOpen();
+    }
+    updater.checkForUpdates({ manual: true }).catch(console.error);
+  } catch (error) {
+    console.error('Menu update check failed:', error);
+  }
+}
 function createWindow() {
   if (mainWindow) { mainWindow.focus(); return Promise.resolve(); }
   windowCreation ||= buildWindow().catch(error => {
@@ -48,7 +126,7 @@ async function buildWindow() {
   } catch {
     logger = { info() {}, error() {}, warn() {}, debug() {}, getLogDir() { return ''; }, getLogFilePath() { return ''; } };
   }
-  logger.info('Electron', `正在启动原生客户端: 架构=${process.arch}, 平台=${process.platform}, 版本=${typeof app.getVersion === 'function' ? app.getVersion() : 'dev'}`);
+  logger.info('Electron', `正在启动原生客户端: 架构=${process.arch}, 平台=${process.platform}, 版本=${getRunningAppVersion()}`);
   const { startServer } = require('../server/index.js');
   serverStart ||= startServer(8899).catch(error => { serverStart = null; throw error; });
   const res = await serverStart;
@@ -135,6 +213,8 @@ async function buildWindow() {
       await new Promise(r => setTimeout(r, 200));
     }
   }
+  getAppUpdater().markHealthy();
+  scheduleAutoUpdateCheck();
 }
 
 const GITHUB_REPO_URL = 'https://github.com/zfdang/hongguo-open-player';
@@ -424,8 +504,68 @@ function registerMiniIpc() {
 
 registerMiniIpc();
 
+function registerUpdateIpc() {
+  const isMainSender = (event) => Boolean(mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents);
+
+  ipcMain.handle('update:get-state', (event) => {
+    if (!isMainSender(event)) return { ok: false, error: '未授权的窗口' };
+    return { ok: true, state: getAppUpdater().getState() };
+  });
+
+  ipcMain.handle('update:check', async (event, options = {}) => {
+    if (!isMainSender(event)) return { ok: false, error: '未授权的窗口' };
+    const state = await getAppUpdater().checkForUpdates({ manual: options?.manual !== false });
+    return { ok: true, state };
+  });
+
+  ipcMain.handle('update:download', async (event) => {
+    if (!isMainSender(event)) return { ok: false, error: '未授权的窗口' };
+    const state = await getAppUpdater().downloadUpdate();
+    return { ok: true, state };
+  });
+
+  ipcMain.handle('update:cancel', (event) => {
+    if (!isMainSender(event)) return { ok: false, error: '未授权的窗口' };
+    return { ok: true, state: getAppUpdater().cancelDownload() };
+  });
+
+  ipcMain.handle('update:restart', (event) => {
+    if (!isMainSender(event)) return { ok: false, error: '未授权的窗口' };
+    return getAppUpdater().restartToApply();
+  });
+
+  ipcMain.handle('update:set-auto-check', async (event, enabled) => {
+    if (!isMainSender(event)) return { ok: false, error: '未授权的窗口' };
+    const state = await getAppUpdater().setAutoCheck(Boolean(enabled));
+    return { ok: true, state };
+  });
+
+  ipcMain.handle('update:skip-version', async (event, version) => {
+    if (!isMainSender(event)) return { ok: false, error: '未授权的窗口' };
+    const state = await getAppUpdater().skipVersion(version);
+    return { ok: true, state };
+  });
+
+  ipcMain.handle('update:reset-bundled', (event) => {
+    if (!isMainSender(event)) return { ok: false, error: '未授权的窗口' };
+    return getAppUpdater().resetToBundledAndRestart();
+  });
+
+  ipcMain.handle('update:dismiss-rollback', (event) => {
+    if (!isMainSender(event)) return { ok: false, error: '未授权的窗口' };
+    return { ok: true, state: getAppUpdater().dismissRollbackNotice() };
+  });
+
+  ipcMain.handle('update:open-release', async (event) => {
+    if (!isMainSender(event)) return { ok: false, error: '未授权的窗口' };
+    return getAppUpdater().openReleasePage();
+  });
+}
+
+registerUpdateIpc();
+
 function showAboutDialog() {
-  const version = typeof app.getVersion === 'function' ? app.getVersion() : '1.0.0';
+  const version = getRunningAppVersion();
   const iconPath = process.platform === 'darwin'
     ? path.join(__dirname, '../../build/icon.png')
     : path.join(__dirname, '../client/assets/app-icon.png');
@@ -466,6 +606,10 @@ function setupMenu() {
               {
                 label: '关于 红果开源播放器',
                 click: () => showAboutDialog()
+              },
+              {
+                label: '检查更新...',
+                click: () => openUpdateCheckFromMenu()
               },
               {
                 label: '生成新的设备 ID',
@@ -550,6 +694,10 @@ function setupMenu() {
           click: () => showAboutDialog()
         },
         {
+          label: '检查更新...',
+          click: () => openUpdateCheckFromMenu()
+        },
+        {
           label: '生成新的设备 ID',
           click: () => {
             if (mainWindow && !mainWindow.isDestroyed()) {
@@ -610,7 +758,7 @@ if (!gotTheLock) {
     if (typeof app.setAboutPanelOptions === 'function') {
       app.setAboutPanelOptions({
         applicationName: '红果开源播放器',
-        applicationVersion: typeof app.getVersion === 'function' ? app.getVersion() : '1.0.0',
+        applicationVersion: getRunningAppVersion(),
         copyright: 'Copyright © 2026 zfdang. Licensed under GPL-3.0.',
         website: GITHUB_REPO_URL,
         credits: GITHUB_REPO_URL
@@ -636,6 +784,10 @@ if (!gotTheLock) {
   });
 
   app.on('will-quit', () => {
+    if (autoCheckTimer) {
+      try { clearTimeout(autoCheckTimer); } catch (_) {}
+      autoCheckTimer = null;
+    }
     unregisterBossKey();
     try { globalShortcut.unregisterAll(); } catch (_) {}
   });

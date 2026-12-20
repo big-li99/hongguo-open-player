@@ -2,6 +2,7 @@ node_modules/
 dist/
 dist-electron/
 build/bytevc2/
+src/electron/build-meta.json
 data/*.json
 data/*.bak
 *.bak
