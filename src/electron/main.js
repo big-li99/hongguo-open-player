@@ -19,6 +19,8 @@ const MINI_MIN_HEIGHT = 124;
 let mainWindow = null;
 let miniWindow = null;
 let miniLastProgress = null; // 小窗最后一次上报的播放进度
+let mainWindowHiddenForMini = false;
+let appQuitting = false;
 let appBaseUrl = '';
 let bossKeyRegistered = false;
 let miniFitApplied = false;
@@ -201,7 +203,10 @@ async function buildWindow() {
   window.webContents.on('will-navigate', guardNavigation);
   window.webContents.on('will-redirect', guardNavigation);
   window.on('closed', () => {
-    if (mainWindow === window) mainWindow = null;
+    if (mainWindow === window) {
+      mainWindow = null;
+      mainWindowHiddenForMini = false;
+    }
   });
 
   for (let attempt = 1; attempt <= 5; attempt++) {
@@ -337,6 +342,58 @@ function toggleMiniWindow(forceShow) {
   return shouldShow;
 }
 
+function hideMainWindowForMini() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow.isVisible() && !mainWindow.isMinimized?.()) return;
+  mainWindowHiddenForMini = true;
+  if (typeof mainWindow.isFullScreen === 'function' && mainWindow.isFullScreen()) {
+    const targetWindow = mainWindow;
+    targetWindow.once('leave-full-screen', () => {
+      if (
+        mainWindowHiddenForMini &&
+        miniWindow &&
+        !miniWindow.isDestroyed() &&
+        mainWindow === targetWindow &&
+        !targetWindow.isDestroyed()
+      ) {
+        targetWindow.hide();
+      }
+    });
+    if (typeof targetWindow.setFullScreen === 'function') {
+      targetWindow.setFullScreen(false);
+      return;
+    }
+  }
+  mainWindow.hide();
+}
+
+function restoreMainWindowAfterMini() {
+  if (!mainWindowHiddenForMini) return;
+  mainWindowHiddenForMini = false;
+  if (appQuitting || !mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  if (!mainWindow.isVisible()) mainWindow.show();
+  mainWindow.focus();
+}
+
+function focusActiveWindow() {
+  if (miniWindow && !miniWindow.isDestroyed()) {
+    if (!miniWindow.isVisible()) {
+      toggleMiniWindow(true);
+    } else {
+      miniWindow.focus();
+    }
+    return true;
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    if (!mainWindow.isVisible()) mainWindow.show();
+    mainWindow.focus();
+    return true;
+  }
+  return false;
+}
+
 function notifyMainMiniState(active, closedPayload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('main:mini-state', Boolean(active));
@@ -358,6 +415,7 @@ function openMiniWindow(payload = {}) {
   if (miniWindow && !miniWindow.isDestroyed()) {
     miniWindow.webContents.send('mini:play', payload);
     if (!miniWindow.isVisible()) miniWindow.show();
+    hideMainWindowForMini();
     miniWindow.focus();
     notifyMainMiniState(true);
     return { ok: true, reused: true };
@@ -414,6 +472,8 @@ function openMiniWindow(payload = {}) {
   mini.webContents.on('will-redirect', guardNavigation);
   mini.once('ready-to-show', () => {
     mini.show();
+    hideMainWindowForMini();
+    mini.focus();
     // 用户手动缩放后不再自动贴合画面比例。
     mini.on('resize', () => {
       if (miniProgrammaticResize > 0) return;
@@ -425,10 +485,12 @@ function openMiniWindow(payload = {}) {
     miniLastProgress = null;
     if (miniWindow === mini) miniWindow = null;
     unregisterBossKey();
+    restoreMainWindowAfterMini();
     notifyMainMiniState(false, lastProgress);
   });
   mini.loadURL(buildMiniUrl(payload)).catch(error => {
     console.error('Mini window failed to load:', error);
+    restoreMainWindowAfterMini();
   });
   registerBossKey();
   notifyMainMiniState(true);
@@ -452,6 +514,7 @@ function registerMiniIpc() {
     try {
       if (!mainWindow || mainWindow.isDestroyed()) await createWindow();
       if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, error: '主窗口不可用' };
+      mainWindowHiddenForMini = false;
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
       mainWindow.focus();
@@ -577,7 +640,8 @@ function showAboutDialog() {
     }
   } catch (_) {}
 
-  dialog.showMessageBox(mainWindow || undefined, {
+  const parentWindow = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : undefined;
+  dialog.showMessageBox(parentWindow, {
     type: 'info',
     title: '关于 红果开源播放器',
     message: `红果开源播放器 v${version}`,
@@ -727,7 +791,8 @@ function setupMenu() {
             if (require('node:fs').existsSync(logFile)) {
               await shell.openPath(logFile);
             } else {
-              dialog.showMessageBox(mainWindow, { type: 'info', title: '日志文件', message: '暂无日志生成' });
+              const parentWindow = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : undefined;
+              dialog.showMessageBox(parentWindow, { type: 'info', title: '日志文件', message: '暂无日志生成' });
             }
           }
         }
@@ -745,10 +810,7 @@ if (!gotTheLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    focusActiveWindow();
   });
 
   app.whenReady().then(() => {
@@ -770,7 +832,7 @@ if (!gotTheLock) {
     });
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
+      if (!focusActiveWindow() && BrowserWindow.getAllWindows().length === 0) {
         createWindow().catch(console.error);
       }
     });
@@ -794,6 +856,7 @@ if (!gotTheLock) {
 
   let quitting = false;
   app.on('before-quit', event => {
+    appQuitting = true;
     if (quitting || !serverInstance) return;
     quitting = true;
     event.preventDefault();

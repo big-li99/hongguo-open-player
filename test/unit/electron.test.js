@@ -20,6 +20,8 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`desktop lifecycle and
     setBounds(bounds) { this.bounds = { ...this.bounds, ...bounds }; this.boundsSet = bounds; this.emit('resize'); }
     isMinimized() { return false; }
     restore() {}
+    isFullScreen() { return Boolean(this.fullScreen); }
+    setFullScreen(value) { this.fullScreen = Boolean(value); if (!this.fullScreen) this.emit('leave-full-screen'); }
     isVisible() { return this.visible !== false; }
     hide() { this.visible = false; }
     close() { this.closed = true; this.emit('closed'); }
@@ -31,7 +33,7 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`desktop lifecycle and
     setContentProtection(value) { this.contentProtection = value; }
     setOpacity(value) { this.opacity = value; }
     show() { this.shown = true; this.visible = true; }
-    focus() {}
+    focus() { this.focusCount = (this.focusCount || 0) + 1; }
   }
   let starts = 0;
   let lastMenuTemplate = [];
@@ -103,10 +105,11 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`desktop lifecycle and
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(openedUrl, 'https://github.com/zfdang/hongguo-open-player');
 
-  // 摸鱼小窗：主窗口可通过 IPC 打开置顶迷你播放器，并复用同一个小窗。
+  // 摸鱼小窗：主窗口可通过 IPC 打开置顶迷你播放器，并隐藏主窗口、复用同一个小窗。
   const miniOpen = ipcHandlers.get('mini:open');
   assert.ok(miniOpen);
   const sender = windows[1].webContents;
+  assert.equal(windows[1].isVisible(), true);
   const opened = await miniOpen({ sender }, { seriesId: '123', seriesTitle: '测试短剧', episodeIndex: 3, positionSec: 12.5 });
   assert.equal(opened.ok, true);
   assert.equal(opened.reused, false);
@@ -124,29 +127,57 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`desktop lifecycle and
   assert.match(mini.loadedUrl, /\/\?mini=1&series=123&title=/);
   assert.match(mini.loadedUrl, /&episode=3&position=12\.500$/);
   assert.equal(mini.shown, true);
+  assert.equal(windows[1].isVisible(), false);
   // 视频元数据就绪后窗口自动贴合画面真实宽高（横屏 16:9 → 320x180），不再固定 9:16。
   const fitVideo = ipcListeners.get('mini:fit-video');
   assert.ok(fitVideo);
   fitVideo({ sender: mini.webContents }, { width: 1920, height: 1080 });
   assert.equal(mini.bounds.width, 320);
   assert.equal(mini.bounds.height, 180);
+  // 老板键隐藏小窗后再唤醒（如点击 Dock / 二次启动），主窗口保持隐藏且恢复显示小窗。
+  ipcListeners.get('mini:hide')();
+  assert.equal(mini.isVisible(), false);
+  assert.equal(windows[1].isVisible(), false);
+  app.emit('activate');
+  assert.equal(mini.isVisible(), true);
+  assert.equal(windows[1].isVisible(), false);
+  ipcListeners.get('mini:hide')();
+  app.emit('second-instance');
+  assert.equal(mini.isVisible(), true);
+  assert.equal(windows[1].isVisible(), false);
+
   const reopened = await miniOpen({ sender }, { seriesId: '456' });
   assert.equal(reopened.ok, true);
   assert.equal(reopened.reused, true);
   assert.equal(windows.length, 3);
+  assert.equal(windows[1].isVisible(), false);
   const denied = await miniOpen({ sender: new EventEmitter() }, { seriesId: '456' });
   assert.equal(denied.ok, false);
 
-  // 小窗进度同步：小窗上报播放进度，小窗直接关闭后主窗口收到 main:mini-closed
+  // 小窗进度同步：小窗上报播放进度，小窗直接关闭后恢复主窗口显示并收到 main:mini-closed
   const syncProgress = ipcListeners.get('mini:sync-progress');
   assert.ok(syncProgress);
   syncProgress({ sender: mini.webContents }, { seriesId: '456', seriesTitle: '第二部', episodeIndex: 2, positionSec: 33.4 });
   mini.close();
+  assert.equal(windows[1].isVisible(), true);
   const closedMsg = windows[1].webContents.sent.find(msg => msg.channel === 'main:mini-closed');
   assert.ok(closedMsg);
   assert.equal(closedMsg.args[0].seriesId, '456');
   assert.equal(closedMsg.args[0].episodeIndex, 2);
   assert.equal(closedMsg.args[0].positionSec, 33.4);
+
+  // 全屏进入小窗：自动退出全屏并隐藏主窗口；通过 mini:return 返回主窗口后恢复显示并关闭小窗。
+  windows[1].fullScreen = true;
+  const reopenedFullscreen = await miniOpen({ sender }, { seriesId: '789', episodeIndex: 1, positionSec: 5 });
+  assert.equal(reopenedFullscreen.ok, true);
+  assert.equal(windows[1].isFullScreen(), false);
+  assert.equal(windows[1].isVisible(), false);
+  const miniReturn = ipcHandlers.get('mini:return');
+  assert.ok(miniReturn);
+  const returned = await miniReturn({ sender: windows[3].webContents }, { seriesId: '789', episodeIndex: 1, positionSec: 9 });
+  assert.equal(returned.ok, true);
+  assert.equal(windows[1].isVisible(), true);
+  assert.equal(windows[3].isDestroyed(), true);
 });
 
 test('packaging artifact names use english hongguo-open-player without breaking chinese productName', () => {
