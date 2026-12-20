@@ -3,6 +3,7 @@ const hg = require('../native/hongguo');
 const hgSearch = require('../native/hongguo-search');
 const hgAppSearch = require('../native/hongguo-app-search');
 const hgCatalog = require('../native/hongguo-app-catalog');
+const hgRecommend = require('../native/hongguo-recommend');
 const hgActor = require('../native/hongguo-actor');
 const appSource = require('../native/app-source');
 const logger = require('./logger');
@@ -163,6 +164,20 @@ class DramaService {
         url: v.url
       })) : []
     };
+  }
+
+  /**
+   * 获取官方推荐流（支持登录账号个性化推荐与匿名通用推荐）
+   */
+  async getRecommendations(options = {}) {
+    return hgRecommend.getRecommendService().fetchRecommendations(options);
+  }
+
+  /**
+   * 清理推荐流游标缓存（登录/登出/更换设备时调用）
+   */
+  clearRecommendSessions() {
+    hgRecommend.getRecommendService().clearSessions();
   }
 
   /**

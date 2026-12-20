@@ -478,6 +478,57 @@ html.platform-mac .app-header {
   box-shadow: 0 4px 12px rgba(0,0,0,0.5);
 }
 
+.cover-top-left-badges {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.corner-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.2;
+  padding: 3px 7px;
+  border-radius: 5px;
+  color: #fff;
+  letter-spacing: 0.2px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.38);
+}
+
+.corner-badge.is-hot {
+  background: linear-gradient(135deg, #ff4d4f 0%, #ff7a18 55%, #f5b041 100%);
+}
+
+.corner-badge.is-new {
+  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+}
+
+.corner-badge.is-default {
+  background: linear-gradient(135deg, #f97316 0%, #ea580c 100%);
+}
+
+.genre-corner-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  padding: 2.5px 5.5px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #e2e8f0;
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+
 .episode-badge {
   position: absolute;
   top: 8px;
@@ -502,6 +553,23 @@ html.platform-mac .app-header {
   padding: 2px 6px;
   border-radius: 4px;
   font-weight: 500;
+  z-index: 2;
+}
+
+.heat-badge {
+  position: absolute;
+  bottom: 8px;
+  right: 8px;
+  background: rgba(12, 14, 20, 0.74);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  color: #ffd08a;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-weight: 600;
+  pointer-events: none;
+  z-index: 2;
 }
 
 .card-info {
@@ -521,6 +589,38 @@ html.platform-mac .app-header {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.card-rank-row {
+  display: flex;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.card-rank-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 2.5px 8px;
+  border-radius: 5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.card-rank-badge.is-rank {
+  background: linear-gradient(90deg, rgba(250, 119, 5, 0.22) 0%, rgba(245, 180, 65, 0.14) 100%);
+  border: 1px solid rgba(250, 140, 22, 0.38);
+  color: #ffbd69;
+}
+
+.card-rank-badge.is-milestone {
+  background: rgba(250, 119, 5, 0.14);
+  border: 1px solid rgba(250, 119, 5, 0.28);
+  color: #ffa952;
 }
 
 .card-tags {
@@ -582,6 +682,67 @@ html.platform-mac .app-header {
 .page-indicator {
   font-size: 13px;
   color: var(--text-sub);
+}
+
+.error-state-actions {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.retry-btn {
+  padding: 8px 20px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  cursor: pointer;
+  font-size: 13px;
+  transition: all 0.18s ease;
+}
+
+.retry-btn:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.retry-btn.is-secondary {
+  background: transparent;
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--text-sub);
+}
+
+.retry-btn.is-secondary:hover {
+  color: var(--text-main);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.recommend-load-more-bar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 36px;
+}
+
+.recommend-load-more-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.recommend-load-more-btn {
+  min-width: 168px;
+}
+
+.recommend-more-error {
+  font-size: 12.5px;
+  color: #f59e0b;
+  margin: 0;
 }
 
 /* ================= 剧场沉浸式播放器视图 ================= */

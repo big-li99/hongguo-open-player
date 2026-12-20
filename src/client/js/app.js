@@ -24,7 +24,7 @@ const app = createApp({
   setup() {
     // 视图模式与导航状态
     const viewMode = ref('catalog'); // 'catalog' | 'theater'
-    const currentTab = ref('hot-drama'); // 'hot-drama' | 'real-drama' | 'comic-drama' | 'ai-drama' | 'history' | 'favorites' | 'search'
+    const currentTab = ref('recommend'); // 'recommend' | 'hot-drama' | 'actors' | 'real-drama' | 'comic-drama' | 'ai-drama' | 'history' | 'favorites' | 'search'
     const searchKeyword = ref('');
     const searchHistory = ref([]);
     const showSearchHistory = ref(false);
@@ -40,6 +40,20 @@ const app = createApp({
     const hasMore = ref(false);
     let catalogRequest = 0;
     let submittedKeyword = '';
+
+    // 官方推荐流状态
+    const recommendCursor = ref('');
+    const recommendMode = ref('auto'); // 'auto' | 'anonymous'
+    const loadingMoreRecommend = ref(false);
+    const recommendMoreError = ref('');
+    const recommendCanFallbackAnonymous = ref(false);
+    const recommendMeta = ref({
+      personalized: false,
+      fallback_reason: '',
+      need_relogin: false,
+      notice: '',
+      user: null,
+    });
 
     // 剧星榜（演员排行榜）状态
     const actors = ref([]);
@@ -552,6 +566,10 @@ const app = createApp({
             notify('红果账号登录成功');
           }
           if (currentTab.value === 'history' && viewMode.value === 'catalog') loadCatalog();
+          else if (currentTab.value === 'recommend' && viewMode.value === 'catalog') {
+            recommendMode.value = 'auto';
+            loadCatalog();
+          }
           return;
         }
         if (data?.status === 'expired') {
@@ -658,6 +676,8 @@ const app = createApp({
           if (!silent) notify(data.notice || '观看进度同步完成');
           if (currentTab.value === 'history' && viewMode.value === 'catalog' && (data.summary?.pulled_merged > 0 || !silent)) {
             loadCatalog();
+          } else if (currentTab.value === 'recommend' && viewMode.value === 'catalog' && data.summary?.pulled_merged > 0) {
+            refreshRecommendWatchedBadges();
           }
         } else if (!silent) {
           notify(data?.notice || data?.error || '同步失败，已保留本地进度');
@@ -698,6 +718,10 @@ const app = createApp({
         qrToken.value = '';
         qrState.value = 'idle';
         notify('已退出红果账号，本地观影历史已保留');
+        if (currentTab.value === 'recommend' && viewMode.value === 'catalog') {
+          recommendMode.value = 'auto';
+          loadCatalog();
+        }
         requestLoginQr();
       } catch (_) {
         notify('退出登录失败，请稍后重试');
@@ -980,15 +1004,48 @@ const app = createApp({
 
     // ================= 目录与数据获取 =================
 
+    function dedupeDramas(items, existing = []) {
+      const seen = new Set(existing.map(item => String(item?.series_id || '')).filter(Boolean));
+      const out = [];
+      for (const item of Array.isArray(items) ? items : []) {
+        const sid = String(item?.series_id || '');
+        if (!sid || seen.has(sid)) continue;
+        seen.add(sid);
+        out.push(item);
+      }
+      return out;
+    }
+
+    async function refreshRecommendWatchedBadges() {
+      if (currentTab.value !== 'recommend' || currentDramas.value.length === 0) return;
+      try {
+        const res = await fetch('/api/history');
+        if (!res?.ok) return;
+        const rows = await res.json();
+        if (!Array.isArray(rows) || currentTab.value !== 'recommend') return;
+        const map = new Map(rows.map(item => [String(item?.series_id || ''), Number(item?.episode_index) || 0]));
+        currentDramas.value = currentDramas.value.map(item => {
+          const watched = map.get(String(item?.series_id || ''));
+          return watched > 0 ? { ...item, watched_index: watched } : item;
+        });
+      } catch (_) {}
+    }
+
     async function loadCatalog() {
       const request = ++catalogRequest;
       loadingCatalog.value = true;
       catalogError.value = null;
+      loadingMoreRecommend.value = false;
+      recommendMoreError.value = '';
+      recommendCanFallbackAnonymous.value = false;
       try {
         const tab = currentTab.value;
         let url;
         if (submittedKeyword) {
           url = `/api/search?keyword=${encodeURIComponent(submittedKeyword)}&page=${currentPage.value}`;
+        } else if (tab === 'recommend') {
+          recommendCursor.value = '';
+          url = `/api/recommend?refresh=1&mode=${encodeURIComponent(recommendMode.value)}`;
         } else if (tab === 'history' || tab === 'favorites') {
           url = `/api/${tab}`;
         } else {
@@ -1001,6 +1058,28 @@ const app = createApp({
         if (Array.isArray(data)) {
           currentDramas.value = data.map(item => ({ ...item, watched_index: item.episode_index }));
           hasMore.value = false;
+        } else if (tab === 'recommend' && !submittedKeyword) {
+          if (data.error || data.success === false) {
+            recommendCanFallbackAnonymous.value = Boolean(data.can_fallback_anonymous);
+            recommendMeta.value = {
+              personalized: Boolean(data.personalized),
+              fallback_reason: String(data.fallback_reason || ''),
+              need_relogin: Boolean(data.need_relogin),
+              notice: String(data.notice || data.error || ''),
+              user: data.user || null,
+            };
+            throw new Error(data.error || '加载推荐失败');
+          }
+          currentDramas.value = dedupeDramas(data.results || []);
+          recommendCursor.value = String(data.cursor || '');
+          hasMore.value = Boolean(data.hasMore && recommendCursor.value);
+          recommendMeta.value = {
+            personalized: Boolean(data.personalized),
+            fallback_reason: String(data.fallback_reason || ''),
+            need_relogin: Boolean(data.need_relogin),
+            notice: String(data.notice || ''),
+            user: data.user || null,
+          };
         } else {
           if (data.error || data.success === false) throw new Error(data.error || '加载失败');
           currentDramas.value = data.results || [];
@@ -1014,6 +1093,62 @@ const app = createApp({
         hasMore.value = false;
       } finally {
         if (request === catalogRequest) loadingCatalog.value = false;
+      }
+    }
+
+    function refreshRecommend(nextMode) {
+      if (nextMode === 'auto' || nextMode === 'anonymous') {
+        recommendMode.value = nextMode;
+      }
+      if (currentTab.value !== 'recommend') {
+        currentTab.value = 'recommend';
+        leaveTheater();
+        closeActorDetail();
+        searchKeyword.value = '';
+        submittedKeyword = '';
+      }
+      return loadCatalog();
+    }
+
+    async function loadMoreRecommend() {
+      if (currentTab.value !== 'recommend' || loadingCatalog.value || loadingMoreRecommend.value || !hasMore.value || !recommendCursor.value) {
+        return;
+      }
+      const request = catalogRequest;
+      loadingMoreRecommend.value = true;
+      recommendMoreError.value = '';
+      try {
+        const url = `/api/recommend?cursor=${encodeURIComponent(recommendCursor.value)}&mode=${encodeURIComponent(recommendMode.value)}`;
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`加载失败 (${response.status})`);
+        const data = await response.json();
+        if (request !== catalogRequest || currentTab.value !== 'recommend') return;
+        if (data.error || data.success === false) {
+          recommendMoreError.value = data.error || '加载更多推荐失败，请重试';
+          if (data.code === 'CURSOR_EXPIRED') {
+            recommendCursor.value = '';
+            hasMore.value = false;
+          }
+          if (data.need_relogin) {
+            recommendMeta.value = {
+              ...recommendMeta.value,
+              need_relogin: true,
+              notice: data.error || '红果账号登录态已失效，请重新扫码登录',
+            };
+          }
+          return;
+        }
+        const appended = dedupeDramas(data.results || [], currentDramas.value);
+        if (appended.length > 0) {
+          currentDramas.value = [...currentDramas.value, ...appended];
+        }
+        recommendCursor.value = String(data.cursor || recommendCursor.value);
+        hasMore.value = Boolean(data.hasMore && recommendCursor.value);
+      } catch (err) {
+        if (request !== catalogRequest || currentTab.value !== 'recommend') return;
+        recommendMoreError.value = err.message || '加载更多推荐失败，请重试';
+      } finally {
+        if (request === catalogRequest) loadingMoreRecommend.value = false;
       }
     }
 
@@ -1082,6 +1217,13 @@ const app = createApp({
         // 切出剧星榜时立即使进行中的榜单请求失效，避免晚到数据污染
         actorRankingRequestId++;
         loadingActors.value = false;
+        if (tab === 'recommend') {
+          recommendMode.value = 'auto';
+          recommendCursor.value = '';
+          recommendMoreError.value = '';
+          recommendCanFallbackAnonymous.value = false;
+          loadingMoreRecommend.value = false;
+        }
         currentPage.value = 1;
         loadCatalog();
       }
@@ -1093,7 +1235,7 @@ const app = createApp({
     }
 
     function goHome() {
-      switchTab('hot-drama');
+      switchTab('recommend');
     }
 
     // ================= 剧星榜（演员排行榜）逻辑 =================
@@ -1794,8 +1936,19 @@ const app = createApp({
     }
 
     function closeTheater() {
+      const watchedSeriesId = activeSeries.value?.series_id ? String(activeSeries.value.series_id) : '';
+      const watchedEp = Number(activeEpisodeIndex.value) || 0;
       leaveTheater();
-      if (['history', 'favorites'].includes(currentTab.value)) loadCatalog();
+      if (['history', 'favorites'].includes(currentTab.value)) {
+        loadCatalog();
+      } else if (currentTab.value === 'recommend' && watchedSeriesId && watchedEp > 0) {
+        // 退出播放返回推荐页时保持列表顺序与滚动位置不变，仅原地更新刚看过剧集的进度角标。
+        currentDramas.value = currentDramas.value.map(item => (
+          String(item?.series_id || '') === watchedSeriesId
+            ? { ...item, watched_index: watchedEp }
+            : item
+        ));
+      }
       nextTick(() => window.scrollTo?.(0, catalogScrollTop));
     }
 
@@ -2742,6 +2895,14 @@ const app = createApp({
       episodeGroups,
       currentGroupEpisodes,
       loadCatalog,
+      refreshRecommend,
+      loadMoreRecommend,
+      recommendMeta,
+      recommendCursor,
+      recommendMode,
+      loadingMoreRecommend,
+      recommendMoreError,
+      recommendCanFallbackAnonymous,
       handleSearch,
       quickSearch,
       switchTab,

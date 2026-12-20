@@ -349,7 +349,7 @@ function getActiveMetadataDevice() {
     return metadataDevice;
 }
 function signedMetadataRequest(apiPath, values = {}, payload = null) {
-    if (!['/reading/distribution/category/landpage/v/', '/reading/bookapi/bookmall/cell/change/v', '/reading/user/celebrity/homepage/v1/', '/reading/user/celebrity/works/v1/'].includes(apiPath)) {
+    if (!['/reading/distribution/category/landpage/v/', '/reading/bookapi/bookmall/cell/change/v', '/reading/bookapi/bookmall/tab/v', '/reading/user/celebrity/homepage/v1/', '/reading/user/celebrity/works/v1/'].includes(apiPath)) {
         throw new Error('不支持的 App 目录接口');
     }
     const targetDevice = getActiveMetadataDevice();
@@ -376,7 +376,7 @@ function signedMetadataRequest(apiPath, values = {}, payload = null) {
 }
 
 // 账号接口签名（登录态 Cookie 由调用方自行携带，不走 requestJson 的匿名设备 Cookie 注入）。
-// 仅保留账号资料与观看进度同步白名单路径。
+// 仅保留账号资料、观看进度同步与官方个性化推荐白名单路径。
 const ACCOUNT_API_ALLOWLIST = [
     '/reading/user/info/v1/',
     '/reading/bookapi/read_history/list/v1/',
@@ -384,6 +384,8 @@ const ACCOUNT_API_ALLOWLIST = [
     '/reading/bookapi/read_progress/list/v1/',
     '/reading/bookapi/multi-detail/v1/',
     '/reading/bookapi/read_progress/upload/v1/',
+    '/reading/bookapi/bookmall/tab/v',
+    '/reading/bookapi/bookmall/cell/change/v',
 ];
 function signedAccountRequest(apiPath, values = {}, identity, { payload = null, gzip = false, host = 'api5-normal-sinfonlinea.fqnovel.com' } = {}) {
     if (!ACCOUNT_API_ALLOWLIST.includes(apiPath)) throw Object.assign(new Error('不支持的账号接口'), { code: 'APP_INPUT' });

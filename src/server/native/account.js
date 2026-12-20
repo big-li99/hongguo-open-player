@@ -22,7 +22,7 @@ const WEB_QUERY = {
 const API_HOST = 'api5-normal-sinfonlinea.fqnovel.com';
 const REQUEST_TIMEOUT = 15000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-const BIG_INT_FIELD = /("(?:vid|video_id|item_id|book_id|series_id|group_id|user_id|biz_user_id)"\s*:\s*)(\d{16,})/g;
+const BIG_INT_FIELD = /("(?:vid|video_id|item_id|book_id|series_id|cell_id|group_id|user_id|biz_user_id)"\s*:\s*)(\d{16,})/g;
 
 const str = value => (value === null || value === undefined ? '' : String(value)).trim();
 const digits = value => str(value).replace(/[^\d]/g, '');

@@ -132,6 +132,7 @@ app.post('/api/device/reset', async (_req, res) => {
     const newDevice = await getPlaybackDevice.rotateDevice(requestJson);
     clearEntryCache();
     danmakuService.resetDanmakuCache();
+    dramaService.clearRecommendSessions();
     logger.info('Device', `新设备生成成功: device_id=${newDevice.device_id}, iid=${newDevice.iid}`);
     res.set('Cache-Control', 'no-store');
     res.json({
@@ -164,6 +165,33 @@ app.get('/api/catalog', async (req, res) => {
   try {
     const { page, category, genre } = req.query;
     const data = await dramaService.catalog({ page, category, genre });
+    res.json(data);
+  } catch (err) {
+    sendApiError(res, err);
+  }
+});
+
+/**
+ * 1.5 官方推荐流（账号个性化 / 匿名通用）
+ */
+app.get('/api/recommend', async (req, res) => {
+  try {
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : '';
+    if (cursor.length > 200) {
+      return res.status(400).json({ error: '推荐游标参数无效' });
+    }
+    const mode = req.query.mode === 'anonymous' ? 'anonymous' : 'auto';
+    const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const data = await dramaService.getRecommendations({ cursor, refresh, mode });
+    if (Array.isArray(data?.results) && data.results.length > 0) {
+      data.results = data.results.map(item => {
+        const progress = storeService.getSeriesProgress(item.series_id);
+        return progress?.episode_index
+          ? { ...item, watched_index: progress.episode_index }
+          : item;
+      });
+    }
+    res.set('Cache-Control', 'no-store');
     res.json(data);
   } catch (err) {
     sendApiError(res, err);
@@ -312,6 +340,7 @@ app.post('/api/account/login/poll', async (req, res) => {
     const syncService = getProgressSyncService();
     const result = await account.pollLogin(token.trim());
     if (result.status === 'confirmed') {
+      dramaService.clearRecommendSessions();
       const profilePromise = account.profile({ timeoutMs: 2500 }).catch(() => null);
       const syncPromise = syncService.syncBidirectional({ mode: 'auto', pushLimit: 20, timeoutMs: 3000 }).catch(() => null);
       const [profileRes, syncRes] = await Promise.all([
@@ -339,6 +368,7 @@ app.post('/api/account/login/poll', async (req, res) => {
 app.post('/api/account/logout', (_req, res) => {
   const result = getAccountService().logout();
   getProgressSyncService().onLogout();
+  dramaService.clearRecommendSessions();
   res.set('Cache-Control', 'no-store');
   res.json(result);
 });

@@ -18,6 +18,7 @@
           <span class="brand-name"><span class="brand-accent">红果</span><span class="brand-suffix">开源播放器</span></span>
         </div>
         <nav class="nav-tabs">
+          <button class="nav-item" :class="{ active: currentTab === 'recommend' && viewMode === 'catalog' }" @click="switchTab('recommend')">✨ 推荐</button>
           <button class="nav-item" :class="{ active: currentTab === 'hot-drama' && viewMode === 'catalog' }" @click="switchTab('hot-drama')">🔥 热门榜单</button>
           <button class="nav-item" :class="{ active: currentTab === 'actors' && viewMode === 'catalog' }" @click="switchTab('actors')">🌟 剧星榜</button>
           <button class="nav-item" :class="{ active: currentTab === 'real-drama' && viewMode === 'catalog' }" @click="switchTab('real-drama')">🎭 真人短剧</button>
@@ -242,6 +243,56 @@
 
       <!-- 剧集卡片网格列表 -->
       <div v-if="viewMode === 'catalog' && currentTab !== 'actors'" class="catalog-container">
+        <!-- 官方推荐状态与操作栏 -->
+        <div v-if="currentTab === 'recommend'" class="history-sync-bar recommend-status-bar">
+          <div class="history-sync-info">
+            <span
+              class="account-status-dot"
+              :class="{
+                'is-warn': recommendMeta.need_relogin || (accountStatus.logged_in && accountNeedsRelogin),
+                'is-ok': recommendMeta.personalized && !recommendMeta.need_relogin && !accountNeedsRelogin,
+                'is-idle': !recommendMeta.personalized && !recommendMeta.need_relogin && !(accountStatus.logged_in && accountNeedsRelogin)
+              }"
+            ></span>
+            <span v-if="recommendMeta.personalized && !recommendMeta.need_relogin">
+              已开启账号个性化推荐（{{ recommendMeta.user?.name || accountStatus.user?.name || '已登录' }}）
+            </span>
+            <span v-else-if="recommendMeta.need_relogin || recommendMeta.fallback_reason === 'auth_expired' || (accountStatus.logged_in && accountNeedsRelogin)">
+              {{ recommendMeta.notice || '红果账号登录态已失效，当前展示官方通用推荐' }}
+            </span>
+            <span v-else-if="recommendMeta.fallback_reason === 'manual_anonymous'">
+              当前正在查看官方通用推荐
+            </span>
+            <span v-else>
+              {{ recommendMeta.notice || '登录后可获取账号个性化推荐，当前展示官方通用推荐' }}
+            </span>
+          </div>
+          <div class="history-sync-actions">
+            <button
+              v-if="!accountStatus.logged_in || recommendMeta.need_relogin || accountNeedsRelogin"
+              class="history-sync-btn is-primary"
+              @click="openAccountModal"
+            >
+              {{ (recommendMeta.need_relogin || accountNeedsRelogin) ? '重新扫码' : '扫码登录' }}
+            </button>
+            <button
+              v-else-if="recommendMeta.fallback_reason === 'manual_anonymous'"
+              class="history-sync-btn is-primary"
+              :disabled="loadingCatalog"
+              @click="refreshRecommend('auto')"
+            >
+              切回账号推荐
+            </button>
+            <button
+              class="history-sync-btn"
+              :disabled="loadingCatalog || loadingMoreRecommend"
+              @click="refreshRecommend()"
+            >
+              {{ loadingCatalog ? '刷新中...' : '🔄 刷新推荐' }}
+            </button>
+          </div>
+        </div>
+
         <!-- 观影历史同步状态栏 -->
         <div v-if="currentTab === 'history'" class="history-sync-bar">
           <div class="history-sync-info">
@@ -285,7 +336,16 @@
           <span class="empty-icon">⚠️</span>
           <h3>短剧加载失败</h3>
           <p>{{ catalogError }}</p>
-          <button class="retry-btn" @click="loadCatalog" style="margin-top: 14px; padding: 8px 20px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.2); background: rgba(255,255,255,0.08); color: #fff; cursor: pointer;">重试加载</button>
+          <div class="error-state-actions">
+            <button class="retry-btn" @click="currentTab === 'recommend' ? refreshRecommend() : loadCatalog()">重试加载</button>
+            <button
+              v-if="currentTab === 'recommend' && recommendCanFallbackAnonymous"
+              class="retry-btn is-secondary"
+              @click="refreshRecommend('anonymous')"
+            >
+              查看通用推荐
+            </button>
+          </div>
         </div>
 
         <!-- 列表空状态 -->
@@ -308,11 +368,27 @@
               <div class="cover-overlay">
                 <span class="play-badge">▶ 立即播放</span>
               </div>
+              <div v-if="drama.corner_badge || drama.genre_badge" class="cover-top-left-badges">
+                <span
+                  v-if="drama.corner_badge"
+                  class="corner-badge"
+                  :class="'is-' + (drama.corner_badge_type || 'default')"
+                >{{ drama.corner_badge }}</span>
+                <span v-if="drama.genre_badge" class="genre-corner-badge">{{ drama.genre_badge }}</span>
+              </div>
               <span class="episode-badge">{{ drama.episode_count ? `全 ${drama.episode_count} 集` : '短剧' }}</span>
               <span v-if="drama.watched_index" class="progress-badge">已看至第 {{ drama.watched_index }} 集</span>
+              <span v-if="drama.heat_text" class="heat-badge">🔥 {{ drama.heat_text }}</span>
             </div>
             <div class="card-info">
               <h4 class="drama-title" :title="drama.series_title">{{ drama.series_title }}</h4>
+              <div v-if="drama.rank_tag || drama.highlight_tag" class="card-rank-row">
+                <span
+                  class="card-rank-badge"
+                  :class="drama.rank_tag ? 'is-rank' : 'is-milestone'"
+                  :title="drama.rank_tag || drama.highlight_tag"
+                >{{ drama.rank_tag ? `🏆 ${drama.rank_tag}` : `🔥 ${drama.highlight_tag}` }}</span>
+              </div>
               <div class="card-tags">
                 <span v-for="(t, i) in (drama.tags || []).slice(0, 3)" :key="i" class="card-tag">{{ t }}</span>
               </div>
@@ -321,8 +397,32 @@
           </div>
         </div>
 
+        <!-- 推荐流“加载更多”控制栏 -->
+        <div v-if="currentTab === 'recommend' && currentDramas.length > 0 && !loadingCatalog" class="recommend-load-more-bar">
+          <p v-if="recommendMoreError" class="recommend-more-error">{{ recommendMoreError }}</p>
+          <div class="recommend-load-more-actions">
+            <button
+              v-if="hasMore"
+              class="page-btn recommend-load-more-btn"
+              :disabled="loadingMoreRecommend"
+              @click="loadMoreRecommend"
+            >
+              {{ loadingMoreRecommend ? '正在加载更多推荐...' : '加载更多推荐' }}
+            </button>
+            <button
+              v-if="recommendMoreError && !hasMore"
+              class="page-btn"
+              :disabled="loadingCatalog"
+              @click="refreshRecommend()"
+            >
+              🔄 刷新推荐
+            </button>
+            <span v-else-if="!hasMore" class="page-indicator">已展示全部推荐，点击上方「刷新推荐」换一批</span>
+          </div>
+        </div>
+
         <!-- 分页控制器 -->
-        <div v-if="(currentDramas.length > 0 || currentPage > 1) && currentTab !== 'history' && currentTab !== 'favorites'" class="pagination-bar">
+        <div v-if="(currentDramas.length > 0 || currentPage > 1) && currentTab !== 'recommend' && currentTab !== 'history' && currentTab !== 'favorites'" class="pagination-bar">
           <button :disabled="currentPage <= 1 || loadingCatalog" class="page-btn" @click="changePage(-1)">上一页</button>
           <span class="page-indicator">第 {{ currentPage }} 页</span>
           <button :disabled="loadingCatalog || !hasMore" class="page-btn" @click="changePage(1)">下一页</button>
@@ -1177,7 +1277,7 @@
             </div>
             <p v-if="qrNotice && qrImage" class="account-qr-tip">{{ qrNotice }}</p>
             <div class="account-isolation-note">
-              <strong>隐私与风控隔离：</strong>账号凭据仅用于同步观看进度；剧集取流、搜索与弹幕仍保持独立匿名设备通道。
+              <strong>隐私与风控隔离：</strong>账号凭据仅用于同步观看进度及获取官方个性化推荐；剧集取流、搜索与弹幕仍保持独立匿名设备通道。
             </div>
           </template>
 
