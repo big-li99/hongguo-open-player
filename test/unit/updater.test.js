@@ -542,3 +542,170 @@ test('bootstrap.js rolls back to bundled main.js when hot-updated entry throws s
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }
 });
+
+test('AppUpdater and update-utils use original-fs under Electron so .asar paths do not trigger Invalid package / EISDIR', async () => {
+  const updatesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-electron-asar-fs-'));
+  const fakeAsar = makeFakeAsarBuffer('electron-asar-payload-' + 'z'.repeat(2048));
+  const gzBuf = zlib.gzipSync(fakeAsar);
+  const manifest = {
+    version: '1.16.0',
+    tag: 'v1.16.0',
+    shellApiVersion: 1,
+    electronMajor: 45,
+    electronVersion: '45.1.0',
+    bytevc2Hash: 'hashA',
+    assetName: 'hongguo-open-player-1.16.0-app.asar.gz',
+    assetUrl: `https://github.com/${UPDATE_REPO}/releases/download/v1.16.0/hongguo-open-player-1.16.0-app.asar.gz`,
+    gzSize: gzBuf.length,
+    gzSha256: sha256(gzBuf),
+    asarSize: fakeAsar.length,
+    asarSha256: sha256(fakeAsar),
+    releaseUrl: `https://github.com/${UPDATE_REPO}/releases/tag/v1.16.0`,
+    notes: '- fix: original-fs for asar hot updates',
+  };
+
+  // Simulate Electron's patched node:fs that intercepts paths ending in .asar.
+  const isAsarFilePath = (p) => typeof p === 'string' && /\.asar$/i.test(p);
+  const patchedFs = {
+    ...fs,
+    createWriteStream(p, ...args) {
+      if (isAsarFilePath(p)) {
+        const err = new Error(`Invalid package ${p}`);
+        return new (require('node:stream').Writable)({
+          construct(cb) { cb(err); },
+          write(_c, _e, cb) { cb(err); },
+        });
+      }
+      return fs.createWriteStream(p, ...args);
+    },
+    createReadStream(p, ...args) {
+      if (isAsarFilePath(p)) {
+        throw new Error(`EISDIR: illegal operation on a directory, in ${p}`);
+      }
+      return fs.createReadStream(p, ...args);
+    },
+    openSync(p, ...args) {
+      if (isAsarFilePath(p)) {
+        throw new Error(`EISDIR: illegal operation on a directory, in ${p}`);
+      }
+      return fs.openSync(p, ...args);
+    },
+    existsSync(p) {
+      if (isAsarFilePath(p)) return false;
+      return fs.existsSync(p);
+    },
+    rmSync(p, ...args) {
+      if (isAsarFilePath(p)) {
+        throw new Error(`Invalid package ${p}`);
+      }
+      return fs.rmSync(p, ...args);
+    },
+    renameSync(from, to) {
+      if (isAsarFilePath(from) || isAsarFilePath(to)) {
+        throw new Error(`Invalid package ${isAsarFilePath(to) ? to : from}`);
+      }
+      return fs.renameSync(from, to);
+    },
+  };
+
+  function loadInElectronEnv(relPath, extraRequires = {}) {
+    const absPath = require.resolve(relPath);
+    const mod = { exports: {} };
+    const ctx = {
+      module: mod,
+      exports: mod.exports,
+      __filename: absPath,
+      __dirname: path.dirname(absPath),
+      console,
+      Buffer,
+      URL,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      globalThis: {},
+      process: {
+        ...process,
+        versions: { ...process.versions, electron: '45.1.0' },
+      },
+      require(name) {
+        if (name in extraRequires) return extraRequires[name];
+        if (name === 'node:fs' || name === 'fs') return patchedFs;
+        if (name === 'original-fs') return fs;
+        return require(name);
+      },
+    };
+    vm.runInNewContext(fs.readFileSync(absPath, 'utf8'), ctx);
+    return mod.exports;
+  }
+
+  try {
+    const electronUpdateUtils = loadInElectronEnv('../../src/electron/update-utils');
+    const { AppUpdater: ElectronAppUpdater } = loadInElectronEnv('../../src/electron/updater', {
+      './update-utils': electronUpdateUtils,
+    });
+
+    const updater = new ElectronAppUpdater({
+      bootInfo: {
+        mode: 'bundled',
+        isPackaged: true,
+        activeVersion: '1.14.2',
+        bundledVersion: '1.14.2',
+        shellMeta: { shellApiVersion: 1, electronMajor: 45, electronVersion: '45.1.0', bytevc2Hash: 'hashA' },
+        updatesDir,
+        rolledBackFrom: null,
+      },
+      fetchImpl: async (url) => {
+        if (url.endsWith('update-manifest.json')) {
+          return { ok: true, status: 200, json: async () => manifest };
+        }
+        return makeStreamResponse(gzBuf, { chunkSize: 256 });
+      },
+    });
+
+    await updater.checkForUpdates({ manual: true });
+    const state = await updater.downloadUpdate();
+    assert.equal(state.status, 'downloaded', `expected downloaded, got error: ${state.error}`);
+    assert.equal(state.downloadedVersion, '1.16.0');
+
+    const stagedAsar = electronUpdateUtils.getVersionAsarPath(updatesDir, '1.16.0');
+    assert.equal(fs.existsSync(stagedAsar), true);
+    assert.equal(electronUpdateUtils.isAsarHeaderValid(stagedAsar), true);
+    assert.equal(await electronUpdateUtils.hashFileSha256(stagedAsar), manifest.asarSha256);
+
+    const target = electronUpdateUtils.resolveBootTarget({
+      updatesDir,
+      bundledVersion: '1.14.2',
+      shellMeta: { shellApiVersion: 1, electronMajor: 45, electronVersion: '45.1.0', bytevc2Hash: 'hashA' },
+    });
+    assert.equal(target.mode, 'hot');
+    assert.equal(target.version, '1.16.0');
+
+    // Re-downloading / overwriting existing staged app.asar should also succeed cleanly.
+    const updater2 = new ElectronAppUpdater({
+      bootInfo: {
+        mode: 'bundled',
+        isPackaged: true,
+        activeVersion: '1.14.2',
+        bundledVersion: '1.14.2',
+        shellMeta: { shellApiVersion: 1, electronMajor: 45, electronVersion: '45.1.0', bytevc2Hash: 'hashA' },
+        updatesDir,
+        rolledBackFrom: null,
+      },
+      fetchImpl: async (url) => {
+        if (url.endsWith('update-manifest.json')) {
+          return { ok: true, status: 200, json: async () => manifest };
+        }
+        return makeStreamResponse(gzBuf, { chunkSize: 256 });
+      },
+    });
+    await updater2.checkForUpdates({ manual: true });
+    const state2 = await updater2.downloadUpdate();
+    assert.equal(state2.status, 'downloaded', `re-stage failed: ${state2.error}`);
+
+    // Resetting to bundled cleans up staged .asar without hitting patched fs.
+    electronUpdateUtils.resetToBundled(updatesDir);
+    assert.equal(fs.existsSync(stagedAsar), false);
+  } finally {
+    fs.rmSync(updatesDir, { recursive: true, force: true });
+  }
+});

@@ -11,6 +11,7 @@ const {
   markBootStarted,
   recordImmediateBootFailure,
   getVersionAsarPath,
+  rawFs,
 } = require('./update-utils');
 
 function readJsonSafe(filePath) {
@@ -86,7 +87,7 @@ function boot() {
       const fallbackVersion = recordImmediateBootFailure(updatesDir, target.version);
       if (fallbackVersion) {
         const fallbackAsar = getVersionAsarPath(updatesDir, fallbackVersion);
-        if (fs.existsSync(fallbackAsar)) {
+        if (rawFs.existsSync(fallbackAsar)) {
           try {
             markBootStarted(updatesDir, fallbackVersion);
             globalThis.__HONGGUO_BOOT_INFO__ = {

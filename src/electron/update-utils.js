@@ -1,7 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const crypto = require('node:crypto');
-const fs = require('node:fs');
+const nodeFs = require('node:fs');
 const path = require('node:path');
+
+// Electron patches `fs`/`node:fs` to treat `.asar` paths as virtual archives,
+// causing raw writes/reads/opens on `.asar` update files to fail with
+// `Invalid package` or `EISDIR`. Use `original-fs` under Electron for disk
+// operations on update files while keeping `node:fs` intact for app-internal reads.
+function resolveRawFs() {
+  if (process.versions?.electron) {
+    try {
+      return require('original-fs');
+    } catch (_) {}
+  }
+  return nodeFs;
+}
+
+const rawFs = resolveRawFs();
 
 const UPDATE_REPO = 'big-li99/hongguo-open-player';
 const UPDATE_RELEASE_BASE = `https://github.com/${UPDATE_REPO}/releases`;
@@ -214,9 +229,9 @@ function defaultState() {
 
 function readUpdateState(updatesDir) {
   const filePath = getStateFilePath(updatesDir);
-  if (!fs.existsSync(filePath)) return defaultState();
+  if (!rawFs.existsSync(filePath)) return defaultState();
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const parsed = JSON.parse(rawFs.readFileSync(filePath, 'utf8'));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return defaultState();
     return {
       activeVersion: normalizeVersion(parsed.activeVersion) || null,
@@ -234,19 +249,19 @@ function readUpdateState(updatesDir) {
 }
 
 function writeUpdateState(updatesDir, nextState) {
-  fs.mkdirSync(updatesDir, { recursive: true });
+  rawFs.mkdirSync(updatesDir, { recursive: true });
   const filePath = getStateFilePath(updatesDir);
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(nextState, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
+  rawFs.writeFileSync(tmpPath, JSON.stringify(nextState, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  rawFs.renameSync(tmpPath, filePath);
   return nextState;
 }
 
 function readVersionMeta(updatesDir, version) {
   try {
     const metaPath = getVersionMetaPath(updatesDir, version);
-    if (!fs.existsSync(metaPath)) return null;
-    return JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    if (!rawFs.existsSync(metaPath)) return null;
+    return JSON.parse(rawFs.readFileSync(metaPath, 'utf8'));
   } catch (_) {
     return null;
   }
@@ -256,7 +271,7 @@ function hasValidInstalledVersion(updatesDir, version, shellMeta) {
   const safe = normalizeVersion(version);
   if (!safe) return false;
   const asarPath = getVersionAsarPath(updatesDir, safe);
-  if (!fs.existsSync(asarPath)) return false;
+  if (!rawFs.existsSync(asarPath)) return false;
   const meta = readVersionMeta(updatesDir, safe);
   if (!meta) return false;
   return evaluateCompatibility(meta, shellMeta).compatible;
@@ -264,21 +279,21 @@ function hasValidInstalledVersion(updatesDir, version, shellMeta) {
 
 function pruneOldVersions(updatesDir, keepVersions = []) {
   const versionsDir = getVersionsDir(updatesDir);
-  if (!fs.existsSync(versionsDir)) return;
+  if (!rawFs.existsSync(versionsDir)) return;
   const keepSet = new Set(keepVersions.map(normalizeVersion).filter(Boolean));
-  for (const entry of fs.readdirSync(versionsDir)) {
+  for (const entry of rawFs.readdirSync(versionsDir)) {
     if (keepSet.has(entry)) continue;
     try {
-      fs.rmSync(path.join(versionsDir, entry), { recursive: true, force: true });
+      rawFs.rmSync(path.join(versionsDir, entry), { recursive: true, force: true });
     } catch (_) {}
   }
 }
 
 function cleanupTempDir(updatesDir) {
   const tmpDir = path.join(updatesDir, 'tmp');
-  if (!fs.existsSync(tmpDir)) return;
+  if (!rawFs.existsSync(tmpDir)) return;
   try {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rawFs.rmSync(tmpDir, { recursive: true, force: true });
   } catch (_) {}
 }
 
@@ -423,12 +438,12 @@ function stageHotUpdate({ updatesDir, version, tempAsarPath, manifest }) {
   const targetAsar = getVersionAsarPath(updatesDir, safe);
   const targetMeta = getVersionMetaPath(updatesDir, safe);
 
-  fs.mkdirSync(targetDir, { recursive: true });
-  if (fs.existsSync(targetAsar)) {
-    fs.rmSync(targetAsar, { force: true });
+  rawFs.mkdirSync(targetDir, { recursive: true });
+  if (rawFs.existsSync(targetAsar)) {
+    rawFs.rmSync(targetAsar, { force: true });
   }
-  fs.renameSync(tempAsarPath, targetAsar);
-  fs.writeFileSync(targetMeta, JSON.stringify({
+  rawFs.renameSync(tempAsarPath, targetAsar);
+  rawFs.writeFileSync(targetMeta, JSON.stringify({
     version: safe,
     shellApiVersion: manifest.shellApiVersion,
     electronMajor: manifest.electronMajor,
@@ -463,7 +478,7 @@ function resetToBundled(updatesDir) {
 function hashFileSha256(filePath) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(filePath);
+    const stream = rawFs.createReadStream(filePath);
     stream.on('data', chunk => hash.update(chunk));
     stream.on('error', reject);
     stream.on('end', () => resolve(hash.digest('hex')));
@@ -473,9 +488,9 @@ function hashFileSha256(filePath) {
 function isAsarHeaderValid(filePath) {
   let fd;
   try {
-    fd = fs.openSync(filePath, 'r');
+    fd = rawFs.openSync(filePath, 'r');
     const header = Buffer.alloc(16);
-    const bytesRead = fs.readSync(fd, header, 0, 16, 0);
+    const bytesRead = rawFs.readSync(fd, header, 0, 16, 0);
     if (bytesRead < 16) return false;
     // ASAR Chromium pickle header starts with uint32(4)
     return header.readUInt32LE(0) === 4;
@@ -483,12 +498,13 @@ function isAsarHeaderValid(filePath) {
     return false;
   } finally {
     if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch (_) {}
+      try { rawFs.closeSync(fd); } catch (_) {}
     }
   }
 }
 
 module.exports = {
+  rawFs,
   UPDATE_REPO,
   UPDATE_RELEASE_BASE,
   UPDATE_MANIFEST_URL,

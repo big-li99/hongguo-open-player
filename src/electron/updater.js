@@ -22,6 +22,7 @@ const {
   stageHotUpdate,
   resetToBundled,
   isAsarHeaderValid,
+  rawFs,
 } = require('./update-utils');
 
 const MANIFEST_TIMEOUT_MS = 12000;
@@ -366,7 +367,7 @@ class AppUpdater {
       const headerTotal = Number(response.headers?.get?.('content-length') || 0);
       const totalBytes = headerTotal > 0 ? headerTotal : (manifest.gzSize || manifest.asarSize || 0);
       const hash = crypto.createHash('sha256');
-      writer = fs.createWriteStream(downloadPath, { mode: 0o600 });
+      writer = rawFs.createWriteStream(downloadPath, { mode: 0o600 });
 
       let downloadedBytes = 0;
       const startedAt = Date.now();
@@ -453,8 +454,8 @@ class AppUpdater {
       }
       const asarHash = crypto.createHash('sha256');
       const gunzip = zlib.createGunzip();
-      const input = fs.createReadStream(downloadPath);
-      const output = fs.createWriteStream(tempAsarPath, { mode: 0o600 });
+      const input = rawFs.createReadStream(downloadPath);
+      const output = rawFs.createWriteStream(tempAsarPath, { mode: 0o600 });
       gunzip.on('data', chunk => asarHash.update(chunk));
       await pipeline(input, gunzip, output);
       const actualAsarSha = asarHash.digest('hex');
@@ -465,7 +466,7 @@ class AppUpdater {
       if (downloadSha256 !== manifest.asarSha256) {
         throw new Error('app.asar SHA256 校验失败，文件可能已损坏或被篡改');
       }
-      fs.renameSync(downloadPath, tempAsarPath);
+      rawFs.renameSync(downloadPath, tempAsarPath);
     }
 
     if (!isAsarHeaderValid(tempAsarPath)) {
@@ -500,7 +501,7 @@ class AppUpdater {
     this.cancelRequested = false;
     this.downloadPromise = (async () => {
       const tmpDir = path.join(this.bootInfo.updatesDir, 'tmp');
-      fs.mkdirSync(tmpDir, { recursive: true });
+      rawFs.mkdirSync(tmpDir, { recursive: true });
       const token = `${manifest.version}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
       const downloadPath = path.join(tmpDir, `${token}.download`);
       const tempAsarPath = path.join(tmpDir, `${token}.asar`);
@@ -526,7 +527,7 @@ class AppUpdater {
         for (const candidate of candidates) {
           if (this.cancelRequested) break;
           try {
-            if (fs.existsSync(downloadPath)) fs.rmSync(downloadPath, { force: true });
+            if (rawFs.existsSync(downloadPath)) rawFs.rmSync(downloadPath, { force: true });
             this.logger.info('Updater', `尝试下载更新包 v${manifest.version}: ${candidate.label}`);
             downloaded = await this.downloadFromCandidate(candidate, manifest, downloadPath);
             winningLabel = candidate.label;
@@ -588,8 +589,8 @@ class AppUpdater {
           error: message,
         });
       } finally {
-        try { if (fs.existsSync(downloadPath)) fs.rmSync(downloadPath, { force: true }); } catch (_) {}
-        try { if (fs.existsSync(tempAsarPath)) fs.rmSync(tempAsarPath, { force: true }); } catch (_) {}
+        try { if (rawFs.existsSync(downloadPath)) rawFs.rmSync(downloadPath, { force: true }); } catch (_) {}
+        try { if (rawFs.existsSync(tempAsarPath)) rawFs.rmSync(tempAsarPath, { force: true }); } catch (_) {}
         this.downloadPromise = null;
       }
     })();
