@@ -6,7 +6,9 @@
 // bounded HTTPS transport; exact episode matching; supported codec selection.
 // Crypto tables and SDK protocol constants below are not user credentials.
 const crypto = require('node:crypto');
+const https = require('node:https');
 const { gzipSync } = require('node:zlib');
+const sharedApiHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 8 });
 const logger = require('../services/logger');
 const { getPlaybackDevice, DEFAULT_VERIFIED_DEVICE } = require('./playback-device');
 const { deviceKey } = require('./device-session');
@@ -194,7 +196,7 @@ function helios(khronos) {
     return Buffer.concat([le32(random), ...output]).toString('base64');
 }
 
-function branchOf(url, body, khronos) { const bodyMd5 = body ? crypto.createHash('md5').update(body).digest() : Buffer.alloc(16); const q = sm3(url.split('?')[1]); const iv = getIv(getIv(getIv(0x20230928, q), bodyMd5), le32(khronos)); const low = iv & 15; return low - (((low * 171) >> 9) * 3); }
+function branchOf(url, body, khronos, precomputedBodyMd5 = null) { const bodyMd5 = precomputedBodyMd5 || (body ? crypto.createHash('md5').update(body).digest() : Buffer.alloc(16)); const q = sm3(url.split('?')[1]); const iv = getIv(getIv(getIv(0x20230928, q), bodyMd5), le32(khronos)); const low = iv & 15; return low - (((low * 171) >> 9) * 3); }
 function playbackRequest(payload, identity, apiBase = VIDEO_API) {
     // v04.10.03 mobile playback signing. The v3 medusa is rejected with an empty
     // HTTP 200 by the current player endpoint; v5 binds the registered device
@@ -354,13 +356,14 @@ function signedMetadataRequest(apiPath, values = {}, payload = null) {
     }
     const targetDevice = getActiveMetadataDevice();
     const body = payload === null ? null : Buffer.from(JSON.stringify(payload));
+    const bodyMd5Buf = body ? crypto.createHash('md5').update(body).digest() : Buffer.alloc(16);
     const khronos = Math.floor(Date.now() / 1000), ticketBase = Date.now();
     let query, url, requestTicket;
     for (let n = 0; n < 128; n += 1) {
         requestTicket = ticketBase + n;
         query = pythonUrlEncode({ ...values, ...targetDevice, ts: String(khronos), _rticket: String(requestTicket) });
         url = `https://api5-normal-sinfonlineb.fqnovel.com${apiPath}?${query}`;
-        if (branchOf(url, body, khronos) === 0) break;
+        if (branchOf(url, body, khronos, bodyMd5Buf) === 0) break;
         if (n === 127) throw new Error('无法生成 App 目录请求签名');
     }
     const headers = {
@@ -399,13 +402,14 @@ function signedAccountRequest(apiPath, values = {}, identity, { payload = null, 
     const device = { ...DEVICE, version_code: versionCode, version_name: versionName, manifest_version_code: versionCode,
         update_version_code: versionCode, pv_player: versionCode, iid: identity.iid, device_id: identity.device_id, cdid: identity.cdid };
     const body = write ? (gzip ? gzipSync(Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload))) : Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload))) : null;
+    const bodyMd5Buf = body ? crypto.createHash('md5').update(body).digest() : Buffer.alloc(16);
     const khronos = Math.floor(Date.now() / 1000), ticketBase = Date.now();
     let requestTicket = ticketBase, query = '', url = '';
     for (let n = 0; n < 128; n += 1) {
         requestTicket = ticketBase + n;
         query = pythonUrlEncode({ ...values, ...device, ts: String(khronos), _rticket: String(requestTicket) });
         url = `https://${host}${apiPath}?${query}`;
-        if (branchOf(url, body, khronos) === 0) break;
+        if (branchOf(url, body, khronos, bodyMd5Buf) === 0) break;
         if (n === 127) throw new Error('无法生成账号请求签名');
     }
     const headers = {
@@ -480,19 +484,25 @@ function checkedUrl(value, domains) {
 async function requestJson(url, options, deadline, signal) {
     const axios = require('axios');
     const requestId = crypto.randomUUID();
-    const { diagnostics, ...transportOptions } = options;
-    const identity = getPlaybackDevice.matchRequest(url);
+    const { diagnostics, identity: explicitIdentity, attemptTimeoutMs, ...transportOptions } = options;
+    const matchedIdentity = getPlaybackDevice.matchRequest(url);
+    const identity = matchedIdentity || explicitIdentity || null;
     for (let redirects = 0; redirects < 4; redirects++) {
         url = checkedUrl(url, ['fqnovel.com', 'snssdk.com']);
-        const timeout = deadline - Date.now();
-        if (timeout <= 0) throw Object.assign(new Error('App 片源请求超时'), { code: 'ETIMEDOUT' });
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw Object.assign(new Error('App 片源请求超时'), { code: 'ETIMEDOUT' });
+        const timeout = attemptTimeoutMs ? Math.min(attemptTimeoutMs, remaining) : remaining;
         const target = new URL(url);
         const started = Date.now();
-        const session = identity && getPlaybackDevice.beginRequest(identity, url);
+        const session = matchedIdentity && getPlaybackDevice.beginRequest(matchedIdentity, url);
         const headers = { ...options.headers };
         if (session) {
             for (const key of Object.keys(headers)) if (key.toLowerCase() === 'cookie') delete headers[key];
             if (session.cookie) headers.Cookie = session.cookie;
+        } else if (explicitIdentity?.cookie) {
+            // 降级探测 DEFAULT_VERIFIED_DEVICE 等非当前设备时，附带其自身 Cookie 而不污染当前设备会话状态
+            const hasCookie = Object.keys(headers).some(key => key.toLowerCase() === 'cookie');
+            if (!hasCookie) headers.Cookie = explicitIdentity.cookie;
         }
         const context = { request_id: requestId, host: target.hostname, path: target.pathname,
             method: options.method || 'GET',
@@ -503,6 +513,7 @@ async function requestJson(url, options, deadline, signal) {
         let response;
         try {
             response = await axios({
+                httpsAgent: sharedApiHttpsAgent,
                 ...transportOptions, headers, url, timeout, signal, maxRedirects: 0,
                 responseType: 'text', transformResponse: [(data) => data],
                 maxContentLength: transportOptions.maxContentLength || 2 * 1024 * 1024, maxBodyLength: 1024 * 1024,
@@ -512,7 +523,7 @@ async function requestJson(url, options, deadline, signal) {
             const isAborted = Boolean(signal?.aborted);
             const code = isAborted ? (signal.reason?.name === 'TimeoutError' ? 'ETIMEDOUT' : 'ERR_CANCELED') : ['ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
                 'ECONNRESET', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'ERR_CANCELED'].includes(error.code) ? error.code : 'ERR_NETWORK';
-            const state = identity && getPlaybackDevice.recordResponse(identity, url, {}, code);
+            const state = matchedIdentity && getPlaybackDevice.recordResponse(matchedIdentity, url, {}, code);
             logger.warn('AppRequest', '接口网络异常', { ...context, elapsed_ms: Date.now() - started, outcome: code, ...state });
             throw Object.assign(new Error(['ECONNABORTED', 'ETIMEDOUT'].includes(code)
                 ? 'App 片源请求超时' : 'App 片源网络请求失败，请稍后重试'), { code, requestId });
@@ -523,7 +534,7 @@ async function requestJson(url, options, deadline, signal) {
         const outcome = response.status !== 200 ? `HTTP_${response.status}` : !raw.trim() && typeof response.data === 'string'
             ? 'EMPTY_RESPONSE' : !parsed || typeof parsed !== 'object' ? 'INVALID_RESPONSE'
                 : businessCode !== 0 ? 'BUSINESS_REJECTED' : 'ok';
-        const state = identity && getPlaybackDevice.recordResponse(identity, url, response.headers, outcome);
+        const state = matchedIdentity && getPlaybackDevice.recordResponse(matchedIdentity, url, response.headers, outcome);
         const logid = String(response.headers?.['x-tt-logid'] || '').slice(0, 128);
         logger[outcome === 'ok' ? 'info' : 'warn']('AppRequest', '接口响应诊断', {
             ...context, status: response.status, elapsed_ms: Date.now() - started,
@@ -581,11 +592,18 @@ function clearEntryCache(vid) {
     if (vid) {
         const key = String(vid);
         entryCache.delete(key);
-        inFlightEntryRequests.delete(key);
+        const existing = inFlightEntryRequests.get(key);
+        if (existing) {
+            existing.controller?.abort(new Error('Entry cache cleared'));
+            inFlightEntryRequests.delete(key);
+        }
     } else {
         entryCache.clear();
         preferredRouteByDevice.clear();
         preferredDetailApiByDevice.clear();
+        for (const existing of inFlightEntryRequests.values()) {
+            existing.controller?.abort(new Error('Entry cache cleared'));
+        }
         inFlightEntryRequests.clear();
         playbackChannelCooldownUntil = 0;
     }
@@ -810,7 +828,7 @@ async function runPlaybackSteps(steps, vid, payload, device, execRequestJson, de
         try {
             if (step.kind === 'tab') {
                 const tabSigned = tabVideoModelRequest(vid, device, step.apiBase);
-                const tabResp = await execRequestJson(tabSigned.url, { method: 'GET', headers: tabSigned.headers }, deadline, signal);
+                const tabResp = await execRequestJson(tabSigned.url, { method: 'GET', headers: tabSigned.headers, identity: device, attemptTimeoutMs: 4000 }, deadline, signal);
                 if (Number(tabResp?.Code || tabResp?.code || 0) === 0) {
                     const rows = tabResp?.data?.video_model_data || tabResp?.data;
                     const row = rows?.[vid] || null;
@@ -827,7 +845,7 @@ async function runPlaybackSteps(steps, vid, payload, device, execRequestJson, de
                 allEmpty = false;
             } else if (step.kind === 'single') {
                 const singleSigned = singleVideoModelRequest(vid, device, step.apiBase);
-                const singleResp = await execRequestJson(singleSigned.url, { method: 'POST', headers: singleSigned.headers, data: singleSigned.body }, deadline, signal);
+                const singleResp = await execRequestJson(singleSigned.url, { method: 'POST', headers: singleSigned.headers, data: singleSigned.body, identity: device, attemptTimeoutMs: 4000 }, deadline, signal);
                 if (Number(singleResp?.Code || singleResp?.code || 0) === 0) {
                     const explicitId = singleResp?.data?.video_id;
                     if (!explicitId || String(explicitId) === String(vid)) {
@@ -845,7 +863,7 @@ async function runPlaybackSteps(steps, vid, payload, device, execRequestJson, de
                 allEmpty = false;
             } else if (step.kind === 'multi') {
                 const signed = playbackRequest(payload, device, step.apiBase);
-                const resp = await execRequestJson(signed.url, { method: 'POST', headers: signed.headers, data: signed.body }, deadline, signal);
+                const resp = await execRequestJson(signed.url, { method: 'POST', headers: signed.headers, data: signed.body, identity: device, attemptTimeoutMs: 4500 }, deadline, signal);
                 if (Number(resp?.Code || resp?.code || 0) !== 0) {
                     throw Object.assign(new Error('App 接口暂未提供本集播放信息'), { code: 'BUSINESS_REJECTED' });
                 }
@@ -856,7 +874,7 @@ async function runPlaybackSteps(steps, vid, payload, device, execRequestJson, de
                 return { response: resp, allEmpty: false };
             } else {
                 const shortSigned = shortplayRequest(vid, device, step.apiBase);
-                const shortResp = await execRequestJson(shortSigned.url, { method: 'POST', headers: shortSigned.headers, data: shortSigned.body }, deadline, signal);
+                const shortResp = await execRequestJson(shortSigned.url, { method: 'POST', headers: shortSigned.headers, data: shortSigned.body, identity: device, attemptTimeoutMs: 4000 }, deadline, signal);
                 const entry = shortResp?.data?.[vid] || (shortResp?.data?.video_model ? shortResp.data : null);
                 if (entry) {
                     const resp = { code: 0, data: { [vid]: entry } };
@@ -1306,7 +1324,7 @@ async function fetchAppSeriesDetail(seriesId, options = {}) {
                 const signed = detailRequest(sid, device, apiBase);
                 const resp = await execRequestJson(
                     signed.url,
-                    { method: 'POST', headers: signed.headers, data: signed.body },
+                    { method: 'POST', headers: signed.headers, data: signed.body, identity: device, attemptTimeoutMs: 4500 },
                     deadline,
                     signal
                 );

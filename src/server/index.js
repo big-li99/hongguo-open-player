@@ -151,9 +151,17 @@ app.post('/api/device/reset', async (_req, res) => {
 app.get('/api/danmaku/:seriesId/:vid', async (req, res) => {
   const { seriesId, vid } = req.params;
   if (!/^\d{6,30}$/.test(seriesId) || !/^\d{6,30}$/.test(vid)) return res.status(400).json({ error: '剧集编号无效' });
-  const result = await require('./native/danmaku').fetchDanmaku({ seriesId, vid, fresh: req.query.fresh === '1' });
-  res.set('Cache-Control', 'no-store');
-  res.json(result);
+  const controller = new AbortController();
+  const onClose = () => { if (!res.writableEnded) controller.abort(new Error('Client disconnected')); };
+  res.once('close', onClose);
+  try {
+    const result = await require('./native/danmaku').fetchDanmaku({ seriesId, vid, fresh: req.query.fresh === '1', signal: controller.signal });
+    if (res.destroyed || res.writableEnded) return;
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } finally {
+    res.removeListener('close', onClose);
+  }
 });
 
 // ================= API 路由 =================
@@ -594,6 +602,7 @@ async function startServer(preferredPort = PORT) {
     server = await listen(0);
   }
   const actualPort = server.address().port;
+  require('./native/bytevc2-transcode').cleanupStaleTempDirs().catch(() => {});
   logger.info('Server', `🚀 红果开源播放器服务已启动: http://127.0.0.1:${actualPort}`);
   logger.info('Server', `📄 运行日志文件: ${logger.getLogFilePath()}`);
   return { app, server, port: actualPort };

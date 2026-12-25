@@ -493,3 +493,92 @@ test('hevc=0 isolates stream plan cache and triggers progressive transcode when 
     appSource.fetchAppPlayUrl = originalFetch;
   }
 });
+
+test('streaming plan expires after playback finishes, evicts on read failure, and deduplicates concurrent builds', async () => {
+  const { Writable } = require('node:stream');
+  const appSource = require('../../src/server/native/app-source');
+  const rangeMedia = require('../../src/server/services/rangeMedia');
+  const originalFetch = appSource.fetchAppPlayUrl;
+  const originalPrepare = rangeMedia.prepareRangeMedia;
+  const service = new StreamService();
+  let fetchCount = 0;
+
+  appSource.fetchAppPlayUrl = async () => {
+    fetchCount++;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return { codec: 'h264', url: 'https://cdn-a.example/v.mp4', contentKey: null };
+  };
+  let failRead = false;
+  rangeMedia.prepareRangeMedia = async () => ({
+    size: 10,
+    bytes: 10,
+    async *read() {
+      if (failRead) throw new Error('CDN 403 expired');
+      yield Buffer.from('0123456789');
+    },
+  });
+
+  try {
+    // 1. Concurrent getStreamingPlan calls deduplicate into a single upstream fetch
+    const [p1, p2] = await Promise.all([
+      service.getStreamingPlan('901', 'auto', new AbortController().signal),
+      service.getStreamingPlan('901', 'auto', new AbortController().signal),
+    ]);
+    assert.equal(p1, p2);
+    assert.equal(fetchCount, 1);
+
+    // 2. Playing releases activeCount in finally, and hard maxExpires prevents immortal plans
+    const res1 = new Writable({ write(_c, _e, cb) { cb(); } });
+    res1.writeHead = () => {};
+    await service.handleStream({ headers: {}, query: {} }, res1, '901');
+    const entry = service.plans.get('901:auto');
+    assert.equal(entry.activeCount, 0);
+
+    entry.expires = Date.now() - 1000;
+    entry.maxExpires = Date.now() - 1000;
+    await service.getStreamingPlan('901', 'auto', new AbortController().signal);
+    assert.equal(fetchCount, 2, 'plan past hard TTL must be refreshed instead of staying immortal');
+
+    // 3. Non-abort CDN read error evicts the broken plan immediately
+    failRead = true;
+    const res2 = new Writable({ write(_c, _e, cb) { cb(); } });
+    res2.writeHead = () => {};
+    await service.handleStream({ headers: {}, query: {} }, res2, '901');
+    assert.equal(service.plans.has('901:auto'), false, 'broken plan should be evicted on read failure');
+  } finally {
+    service.shutdown();
+    appSource.fetchAppPlayUrl = originalFetch;
+    rangeMedia.prepareRangeMedia = originalPrepare;
+  }
+});
+
+test('dynamic CDN health scoring ranks faster/healthier hosts higher and downloadFastestMedia only races same tier', async () => {
+  const service = new StreamService();
+  service.recordHostMetrics('cdn-bad.example', { ok: false });
+  service.recordHostMetrics('cdn-bad.example', { ok: false });
+  service.recordHostMetrics('cdn-fast.example', { ok: true, bytes: 4 * 1024 * 1024, elapsedMs: 500 });
+
+  const sorted = service.sortVariantsByCdnPriority([
+    { codec: 'h264', quality: '1080p', width: 1080, height: 1920, url: 'https://cdn-bad.example/a.mp4' },
+    { codec: 'h264', quality: '1080p', width: 1080, height: 1920, url: 'https://cdn-fast.example/a.mp4' },
+    { codec: 'h264', quality: '720p', width: 720, height: 1280, url: 'https://cdn-fast.example/b.mp4' },
+  ]);
+  assert.equal(sorted[0].url, 'https://cdn-fast.example/a.mp4');
+  assert.equal(sorted[1].url, 'https://cdn-bad.example/a.mp4');
+  assert.equal(sorted[2].url, 'https://cdn-fast.example/b.mp4');
+
+  // Racing must stay within top tier (1080p) and not silently downgrade to 720p while 1080p is still downloading
+  const requested = [];
+  service.downloadWithParallelRanges = async (url) => {
+    requested.push(url);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    return Buffer.from('ok');
+  };
+  const result = await service.downloadFastestMedia([
+    { codec: 'h264', quality: '1080p', width: 1080, height: 1920, url: 'https://cdn-only1080.example/a.mp4' },
+    { codec: 'h264', quality: '720p', width: 720, height: 1280, url: 'https://cdn-720.example/b.mp4' },
+  ]);
+  assert.equal(result.variant.quality, '1080p');
+  assert.deepEqual(requested, ['https://cdn-only1080.example/a.mp4']);
+  service.shutdown();
+});

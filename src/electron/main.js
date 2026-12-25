@@ -879,10 +879,11 @@ if (!gotTheLock) {
     }
     unregisterBossKey();
     try { globalShortcut.unregisterAll(); } catch (_) {}
-    require('../server/services/streamService').shutdown();
+    const streamShutdown = Promise.resolve(require('../server/services/streamService').shutdown());
     serverInstance.close();
     serverInstance.closeAllConnections?.();
     Promise.allSettled([
+      streamShutdown,
       require('../server/services/storeService').pending,
       require('../server/services/progressSyncService').getProgressSyncService().flushPending({ timeoutMs: 1500 }),
     ]).catch(console.error).finally(() => app.quit());

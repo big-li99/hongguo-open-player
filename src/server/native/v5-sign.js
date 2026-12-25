@@ -77,9 +77,9 @@ const HASH_TABLE = [
 function ivOf(query, body, ts) {
     return getIv(getIv(getIv(0x20230928, query), body), le32(ts));
 }
-function branchV5(queryString, body, ts) {
+function branchV5(queryString, body, ts, precomputedBodyDigest = null) {
     const query = sm3(Buffer.from(queryString));
-    const digest = body != null ? md5(body) : Buffer.alloc(16);
+    const digest = precomputedBodyDigest || (body != null ? md5(body) : Buffer.alloc(16));
     const low = ivOf(query, digest, ts) & 15;
     return low === 12 ? 0 : 1;
 }
@@ -382,20 +382,31 @@ function encodeValues(values) {
 // returns { url, headers } where headers only contain v5 signing + body headers.
 function signPlaybackV5(base, values, body, now = Date.now(), options = {}) {
     const ts = Math.floor(now / 1000);
+    const bodyDigest = body != null ? md5(body) : Buffer.alloc(16);
+    const entries = Object.entries(values);
+    const rticketIdx = entries.findIndex(([k]) => k === '_rticket');
+    const encodedEntries = entries.map(([k, v]) => `${encodeValue(k)}=${encodeValue(v)}`);
+    const prefix = rticketIdx >= 0
+        ? (rticketIdx > 0 ? `${encodedEntries.slice(0, rticketIdx).join('&')}&_rticket=` : '_rticket=')
+        : (encodedEntries.length ? `${encodedEntries.join('&')}&_rticket=` : '_rticket=');
+    const suffix = rticketIdx >= 0 && rticketIdx + 1 < encodedEntries.length
+        ? `&${encodedEntries.slice(rticketIdx + 1).join('&')}`
+        : '';
+
     for (let offset = 0; offset < 1024; offset += 1) {
         const ticket = now + offset;
+        const query = `${prefix}${ticket}${suffix}`;
+        if (branchV5(query, body, ts, bodyDigest) !== 0) continue;
         const next = { ...values, _rticket: String(ticket) };
-        const query = encodeValues(next);
-        if (branchV5(query, body, ts) !== 0) continue;
         const url = `${base}?${query}`;
         const headers = {
             'x-khronos': String(ts),
             'x-helios': heliosV5(ts, options),
-            'x-medusa': medusaV5(url.substring(base.length + 1), body, ts, next, { ...options, now: options.now ?? now }),
+            'x-medusa': medusaV5(query, body, ts, next, { ...options, now: options.now ?? now }),
         };
         if (body && body.length > 0) {
             headers['Content-Type'] = 'application/json; charset=utf-8';
-            headers['x-ss-stub'] = upperHex(md5(body));
+            headers['x-ss-stub'] = upperHex(bodyDigest);
         }
         return { url, headers };
     }

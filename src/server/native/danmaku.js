@@ -31,6 +31,8 @@
  */
 
 const axios = require('axios');
+const https = require('node:https');
+const danmakuHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 8, maxFreeSockets: 4 });
 const fs = require('node:fs');
 const sign = require('./danmaku-sign');
 const { getPlaybackDevice } = require('./playback-device');
@@ -313,7 +315,8 @@ function buildBody(vid, bookId, start, duration, cursor = '') {
  * 时间戳与 nonce 在**同一个函数里**生成并共用：签名是对 query 字符串算的，
  * query 里含 `_rticket`，而 `X-Khronos` 用的是秒。三者不一致就是无效签名。
  */
-async function requestWindow({ vid, bookId, start, duration, cursor = '', transport = axios.post, now = Date.now, random = require('node:crypto').randomBytes, device }) {
+async function requestWindow({ vid, bookId, start, duration, cursor = '', transport = axios.post, now = Date.now, random = require('node:crypto').randomBytes, device, signal }) {
+  signal?.throwIfAborted();
   const stampMs = now();
   const stamp = Math.floor(stampMs / 1000);
   const nonce = random(sign.NONCE_BYTES);
@@ -332,10 +335,13 @@ async function requestWindow({ vid, bookId, start, duration, cursor = '', transp
     ...sign.signCommentHeaders({ rawQuery, stamp, nonce }),
   };
 
+  const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT);
+  const combinedSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
   const response = await transport(url, JSON.stringify(buildBody(vid, bookId, start, duration, cursor)), {
+    httpsAgent: danmakuHttpsAgent,
     headers,
     timeout: REQUEST_TIMEOUT,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT),
+    signal: combinedSignal,
     maxRedirects: 0,
     responseType: 'text',
     maxContentLength: MAX_RESPONSE_BYTES,
@@ -439,10 +445,54 @@ async function fetchDanmaku(options = {}) {
   const hit = cache.get(cacheKey);
   // `fresh` 供界面上的"重试"使用：失败结果有 15 秒 TTL，不绕过的话用户点了重试
   // 只会再拿到同一条缓存失败，看起来像按钮没反应。
-  if (hit && hit.expires > Date.now() && options.fresh !== true) return present(hit.result, hit.items, limit);
+  if (hit && hit.expires > Date.now() && options.fresh !== true) {
+    cache.delete(cacheKey);
+    cache.set(cacheKey, hit);
+    return present(hit.result, hit.items, limit);
+  }
+  const callerSignal = options.signal;
   if (pending.has(cacheKey)) {
-    const shared = await pending.get(cacheKey);
-    return present(shared.result, shared.items, limit);
+    const entry = pending.get(cacheKey);
+    if (!callerSignal) {
+      const shared = await entry.promise;
+      return present(shared.result, shared.items, limit);
+    }
+    if (callerSignal.aborted) {
+      return finalize({ seriesId, vid, items: [], error: '弹幕请求已取消' });
+    }
+    const waiter = Symbol();
+    entry.waiters.add(waiter);
+    try {
+      const shared = await new Promise((resolve, reject) => {
+        const onAbort = () => reject(callerSignal.reason || Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        callerSignal.addEventListener('abort', onAbort, { once: true });
+        entry.promise.then(
+          val => { callerSignal.removeEventListener('abort', onAbort); resolve(val); },
+          err => { callerSignal.removeEventListener('abort', onAbort); reject(err); }
+        );
+      });
+      return present(shared.result, shared.items, limit);
+    } catch (_) {
+      return finalize({ seriesId, vid, items: [], error: '弹幕请求已取消' });
+    } finally {
+      entry.waiters.delete(waiter);
+      if (callerSignal.aborted && entry.waiters.size === 0) {
+        entry.controller.abort(callerSignal.reason);
+      }
+    }
+  }
+
+  const controller = new AbortController();
+  const entry = { controller, waiters: new Set(), promise: null };
+  const initialWaiter = Symbol();
+  entry.waiters.add(initialWaiter);
+  const onCallerAbort = () => {
+    entry.waiters.delete(initialWaiter);
+    if (entry.waiters.size === 0) controller.abort(callerSignal.reason);
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) return finalize({ seriesId, vid, items: [], error: '弹幕请求已取消' });
+    callerSignal.addEventListener('abort', onCallerAbort, { once: true });
   }
 
   const task = (async () => {
@@ -456,13 +506,33 @@ async function fetchDanmaku(options = {}) {
     let failure = '';
 
     try {
+      // 整集分页只解析一次设备身份，避免 40 页重复 resolveDeviceIdentity
+      const resolvedDevice = options.device || await resolveDeviceIdentity();
       for (let page = 0; page < MAX_PAGES; page++) {
-        if (page > 0) await new Promise(resolve => setTimeout(resolve, PAGE_GAP_MS));
+        if (controller.signal.aborted) {
+          failure = '弹幕请求已取消';
+          break;
+        }
+        if (page > 0) {
+          await new Promise(resolve => {
+            const t = setTimeout(resolve, PAGE_GAP_MS);
+            t.unref?.();
+            controller.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+          });
+          if (controller.signal.aborted) {
+            failure = '弹幕请求已取消';
+            break;
+          }
+        }
 
         let payload;
         try {
-          payload = await requestWindow({ vid, bookId: seriesId, start, duration, cursor, transport, now, random, device: options.device });
+          payload = await requestWindow({ vid, bookId: seriesId, start, duration, cursor, transport, now, random, device: resolvedDevice, signal: controller.signal });
         } catch (error) {
+          if (controller.signal.aborted) {
+            failure = '弹幕请求已取消';
+            break;
+          }
           // 错误说明要能让用户自己判断：发生了什么、已经试过什么、还能做什么。
           // 首页失败说明源不可用；后续页失败则保留已拿到的部分，不把整集判死。
           // 不透传异常文本：Axios 错误可能携带签名 URL 或设备指纹。
@@ -526,28 +596,36 @@ async function fetchDanmaku(options = {}) {
 
     collected.sort((a, b) => a.time - b.time);
 
-    // 缓存完整结果与完整列表；limit 只在呈现时裁剪，避免缓存被"半截"结果污染。
+    // 缓存完整结果与完整列表；客户端主动取消不写入缓存，避免污染后续请求。
     const result = finalize({ seriesId, vid, items: collected, truncated, error: failure });
-    cache.set(cacheKey, {
-      expires: Date.now() + (failure ? CACHE_TTL_FAIL : CACHE_TTL_OK),
-      items: collected,
-      result,
-    });
-    while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+    if (!controller.signal.aborted) {
+      cache.set(cacheKey, {
+        expires: Date.now() + (failure ? CACHE_TTL_FAIL : CACHE_TTL_OK),
+        items: collected,
+        result,
+      });
+      while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+    }
     return { result, items: collected };
   })();
 
-  pending.set(cacheKey, task);
+  entry.promise = task;
+  pending.set(cacheKey, entry);
   try {
     const { result, items } = await task;
     return present(result, items, limit);
   } finally {
-    pending.delete(cacheKey);
+    if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+    entry.waiters.delete(initialWaiter);
+    if (pending.get(cacheKey) === entry) pending.delete(cacheKey);
   }
 }
 
 /** 仅供测试：清空缓存与在途状态。 */
 function resetDanmakuCache() {
+  for (const entry of pending.values()) {
+    try { entry.controller?.abort(new Error('Danmaku cache reset')); } catch (_) {}
+  }
   cache.clear();
   pending.clear();
   explicitIdentity = null;

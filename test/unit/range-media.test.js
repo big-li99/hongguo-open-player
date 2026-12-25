@@ -23,7 +23,7 @@ for (const metadataLast of [false, true]) test(`streaming random byte ranges mat
   t.after(() => new Promise(resolve => server.close(resolve)));
   const plan = await prepareRangeMedia({ url: `http://127.0.0.1:${server.address().port}`, contentKey: key }, () => ({}), new AbortController().signal);
   assert.ok(transferred <= 65536 + 4096, 'metadata preparation must stay within the bounded prefetch budget');
-  assert.equal(requests, metadataLast ? 3 : 1);
+  assert.equal(requests, metadataLast ? 2 : 1);
   assert.equal(plan.size, expected.length);
   for (const [start, end] of [[0, 255], [1031, 2009], [expected.length - 100, expected.length - 1], [0, expected.length - 1]]) {
     const pieces = [];
@@ -81,4 +81,53 @@ test('prefetch handles short files and rejects malformed range responses', async
   assert.ok(plan.size > 0);
   malformed = true;
   await assert.rejects(prepareRangeMedia(variant, () => ({}), new AbortController().signal), /Invalid CDN size probe/);
+});
+
+test('rangeMedia reuses 64KB prefix and fails over mid-stream to alternate CDN mirror', async t => {
+  const key = crypto.randomBytes(16);
+  const encrypted = encryptedMp4(crypto.randomBytes(700 * 1024), key, crypto.randomBytes(8));
+  const expected = decryptMp4Buffer(Buffer.from(encrypted), key);
+  let primaryReads = 0;
+  let backupReads = 0;
+  let primaryBroken = false;
+  const serveRange = (req, res, fail) => {
+    if (fail) { res.writeHead(403); res.end('expired'); return; }
+    const [, a, b] = req.headers.range.match(/bytes=(\d+)-(\d+)/);
+    const from = Number(a), to = Math.min(Number(b), encrypted.length - 1);
+    res.writeHead(206, { 'Content-Range': `bytes ${from}-${to}/${encrypted.length}` });
+    res.end(encrypted.subarray(from, to + 1));
+  };
+  const primary = http.createServer((req, res) => { primaryReads++; serveRange(req, res, primaryBroken); });
+  const backup = http.createServer((req, res) => { backupReads++; serveRange(req, res, false); });
+  await Promise.all([
+    new Promise(resolve => primary.listen(0, '127.0.0.1', resolve)),
+    new Promise(resolve => backup.listen(0, '127.0.0.1', resolve)),
+  ]);
+  t.after(() => Promise.all([
+    new Promise(resolve => primary.close(resolve)),
+    new Promise(resolve => backup.close(resolve)),
+  ]));
+
+  const primaryUrl = `http://127.0.0.1:${primary.address().port}/v.mp4`;
+  const backupUrl = `http://127.0.0.1:${backup.address().port}/v.mp4`;
+  const plan = await prepareRangeMedia(
+    { url: primaryUrl, contentKey: key },
+    () => ({}),
+    new AbortController().signal,
+    { alternates: [{ url: backupUrl, contentKey: key }] }
+  );
+  const readsAfterPrep = primaryReads;
+
+  // Reading inside first 64KB should reuse prefix without extra network GETs
+  const headPieces = [];
+  for await (const chunk of plan.read(0, 1024, new AbortController().signal)) headPieces.push(chunk);
+  assert.deepEqual(Buffer.concat(headPieces), expected.subarray(0, 1025));
+  assert.equal(primaryReads, readsAfterPrep);
+
+  // Break primary mid-stream; reading full file should seamlessly fail over to backup CDN
+  primaryBroken = true;
+  const fullPieces = [];
+  for await (const chunk of plan.read(0, expected.length - 1, new AbortController().signal)) fullPieces.push(chunk);
+  assert.deepEqual(Buffer.concat(fullPieces), expected);
+  assert.ok(backupReads >= 1, 'should have failed over to backup CDN');
 });
