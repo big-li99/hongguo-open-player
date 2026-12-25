@@ -2,8 +2,9 @@
 const express = require('express');
 const http = require('node:http');
 const path = require('path');
-const { randomBytes } = require('node:crypto');
+const { randomBytes, timingSafeEqual } = require('node:crypto');
 const sessionToken = randomBytes(32).toString('hex');
+const sessionTokenBuf = Buffer.from(sessionToken, 'utf8');
 const dramaService = require('./services/dramaService');
 const streamService = require('./services/streamService');
 const storeService = require('./services/storeService');
@@ -54,21 +55,45 @@ app.use((req, res, next) => {
   next();
 });
 
+function isValidSessionTokenValue(candidate) {
+  if (typeof candidate !== 'string') return false;
+  const buf = Buffer.from(candidate, 'utf8');
+  if (buf.length !== sessionTokenBuf.length) return false;
+  return timingSafeEqual(buf, sessionTokenBuf);
+}
+
+function issueSessionCookies(req, res) {
+  const port = req.socket?.localPort;
+  const portCookieName = port ? `player_session_${port}` : null;
+  if (portCookieName) {
+    res.cookie(portCookieName, sessionToken, { httpOnly: true, sameSite: 'strict', path: '/' });
+  }
+  res.cookie('player_session', sessionToken, { httpOnly: true, sameSite: 'strict', path: '/' });
+  res.set('Cache-Control', 'no-store');
+}
+
 app.use((req, res, next) => {
   const normalizedPath = req.path.toLowerCase();
   const port = req.socket?.localPort;
   const portCookieName = port ? `player_session_${port}` : null;
   if (normalizedPath.startsWith('/api/')) {
     const cookies = String(req.headers.cookie || '').split(';').map(value => value.trim());
-    const hasValidSession = (portCookieName && cookies.includes(`${portCookieName}=${sessionToken}`)) ||
-                            cookies.includes(`player_session=${sessionToken}`);
+    let hasValidSession = false;
+    for (const pair of cookies) {
+      const eq = pair.indexOf('=');
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq);
+      const val = pair.slice(eq + 1);
+      if ((portCookieName && name === portCookieName) || name === 'player_session') {
+        if (isValidSessionTokenValue(val)) {
+          hasValidSession = true;
+          break;
+        }
+      }
+    }
     if (!hasValidSession) return res.status(401).json({ error: '请从播放器首页建立本地会话' });
   } else if (normalizedPath === '/' || normalizedPath === '/index.html') {
-    if (portCookieName) {
-      res.cookie(portCookieName, sessionToken, { httpOnly: true, sameSite: 'strict', path: '/' });
-    }
-    res.cookie('player_session', sessionToken, { httpOnly: true, sameSite: 'strict', path: '/' });
-    res.set('Cache-Control', 'no-store');
+    issueSessionCookies(req, res);
   }
   next();
 });
@@ -265,8 +290,9 @@ app.post('/api/prefetch/:vid', (req, res) => {
   const { vid } = req.params;
   if (!/^\d{1,30}$/.test(vid)) return res.status(400).json({ error: '无效的分集编号' });
   const nextVids = [];
-  if (req.query?.next_vids) {
+  if (typeof req.query?.next_vids === 'string' && req.query.next_vids.length <= 1024) {
     for (const v of req.query.next_vids.split(',')) {
+      if (nextVids.length >= 20) break;
       const clean = v.trim();
       if (/^\d{1,30}$/.test(clean) && !nextVids.includes(clean)) nextVids.push(clean);
     }
@@ -279,6 +305,7 @@ app.post('/api/prefetch/:vid', (req, res) => {
 
 app.get('/api/stream/:vid', (req, res) => {
   const { vid } = req.params;
+  if (!/^\d{1,30}$/.test(vid)) return res.status(400).json({ error: '无效的分集编号' });
   streamService.handleStream(req, res, vid);
 });
 
@@ -486,13 +513,31 @@ app.get('/api/actors/:actorId/works', async (req, res) => {
 /**
  * 11. 前端播放器核心事件/报错上报日志接口
  */
+const clientLogTimestamps = [];
 app.post('/api/client-log', (req, res) => {
+  const now = Date.now();
+  while (clientLogTimestamps.length && now - clientLogTimestamps[0] > 60000) {
+    clientLogTimestamps.shift();
+  }
+  if (clientLogTimestamps.length >= 60) {
+    return res.status(429).json({ error: '日志上报过于频繁，请稍后重试' });
+  }
+  clientLogTimestamps.push(now);
+
   const { level = 'INFO', tag = 'ClientPlayer', message, extra } = req.body || {};
   if (message && typeof message === 'string') {
-    const cleanMsg = message.slice(0, 500);
-    if (level === 'ERROR') logger.error(tag, cleanMsg, extra);
-    else if (level === 'WARN') logger.warn(tag, cleanMsg, extra);
-    else logger.info(tag, cleanMsg, extra);
+    const safeTag = typeof tag === 'string' && /^[A-Za-z0-9_.-]{1,32}$/.test(tag) ? tag : 'ClientPlayer';
+    const cleanMsg = message.replace(/[\r\n\x00-\x1f\x7f]/g, ' ').slice(0, 500);
+    let safeExtra;
+    if (extra !== undefined) {
+      try {
+        const serialized = typeof extra === 'string' ? extra : JSON.stringify(extra);
+        safeExtra = serialized.replace(/[\r\n\x00-\x1f\x7f]/g, ' ').slice(0, 1024);
+      } catch (_) {}
+    }
+    if (level === 'ERROR') logger.error(safeTag, cleanMsg, safeExtra);
+    else if (level === 'WARN') logger.warn(safeTag, cleanMsg, safeExtra);
+    else logger.info(safeTag, cleanMsg, safeExtra);
   }
   res.json({ success: true });
 });
@@ -595,6 +640,7 @@ app.use((error, req, res, next) => {
 
 // 前端 SPA 页面兜底
 app.use((req, res) => {
+  issueSessionCookies(req, res);
   res.sendFile(path.join(clientDir, 'index.html'));
 });
 
@@ -636,7 +682,24 @@ async function startServer(preferredPort = PORT) {
 
 // CLI 直接运行模式
 if (require.main === module) {
-  startServer().then(({ port }) => {
+  startServer().then(({ server, port }) => {
+    let shuttingDown = false;
+    const gracefulShutdown = (signal) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      logger.info('Server', `收到 ${signal} 信号，正在优雅关闭服务并保存状态...`);
+      const streamCleanup = Promise.resolve(streamService.shutdown());
+      server.close();
+      server.closeAllConnections?.();
+      Promise.allSettled([
+        streamCleanup,
+        storeService.pending,
+        getProgressSyncService().flushPending({ timeoutMs: 1500 }),
+      ]).finally(() => process.exit(0));
+    };
+    process.once('SIGINT', () => gracefulShutdown('SIGINT'));
+    process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+
     if (process.argv.includes('--open') || process.env.HONGGUO_AUTO_OPEN === '1') {
       const url = `http://127.0.0.1:${port}`;
       const cmd = process.platform === 'darwin' ? `open "${url}"` :

@@ -3211,6 +3211,8 @@ const app = createApp({
           // 小窗直接关闭时同步进度，主动返回主窗口时同时无缝续播
           hostUnsubscribers.push(window.hongguoDesktop.onMiniClosed?.(payload => handleDramaSync(payload, false)));
           hostUnsubscribers.push(window.hongguoDesktop.onOpenDrama?.(payload => handleDramaSync(payload, true)));
+          hostUnsubscribers.push(window.hongguoDesktop.onMenuResetDevice?.(() => resetDevice()));
+          hostUnsubscribers.push(window.hongguoDesktop.onMenuOpenMiniPlayer?.(() => openMiniPlayer()));
           if (window.hongguoDesktop.onUpdateState) {
             hostUnsubscribers.push(window.hongguoDesktop.onUpdateState(applyUpdateStateSnapshot));
           }

@@ -132,22 +132,31 @@ test('webMediaRequestOptions lookup allows Fake-IP for media domains and rejects
     dns.lookup = originalLookup;
   }
 
-  // 4. Loopback on trusted domain must fail
-  try {
-    dns.lookup = (hostname, options, callback) => {
-      callback(null, [{ address: '127.0.0.1', family: 4 }]);
-    };
-    const cdnOptions = webMediaRequestOptions('https://v9-reading-video.fqnovel.com/video/sample.mp4');
-    await new Promise((resolve, reject) => {
-      cdnOptions.lookup('v9-reading-video.fqnovel.com', {}, (err) => {
-        if (err) {
-          assert.equal(err.code, 'ERR_WEB_MEDIA_ADDRESS');
-          return resolve();
-        }
-        reject(new Error('Should have rejected loopback for trusted domain'));
+  // 4. Loopback, link-local metadata, and IPv4-mapped loopback on trusted domain must fail
+  for (const [address, family] of [
+    ['127.0.0.1', 4],
+    ['127.0.0.2', 4],
+    ['169.254.169.254', 4],
+    ['::1', 6],
+    ['fe80::1', 6],
+    ['::ffff:127.0.0.1', 6],
+  ]) {
+    try {
+      dns.lookup = (hostname, options, callback) => {
+        callback(null, [{ address, family }]);
+      };
+      const cdnOptions = webMediaRequestOptions('https://v9-reading-video.fqnovel.com/video/sample.mp4');
+      await new Promise((resolve, reject) => {
+        cdnOptions.lookup('v9-reading-video.fqnovel.com', {}, (err) => {
+          if (err) {
+            assert.equal(err.code, 'ERR_WEB_MEDIA_ADDRESS');
+            return resolve();
+          }
+          reject(new Error(`Should have rejected ${address} for trusted domain`));
+        });
       });
-    });
-  } finally {
-    dns.lookup = originalLookup;
+    } finally {
+      dns.lookup = originalLookup;
+    }
   }
 });

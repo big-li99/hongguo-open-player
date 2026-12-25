@@ -642,6 +642,20 @@ class StreamService {
     }
   }
 
+  safeStreamErrorMessage(error) {
+    const map = {
+      EMPTY_RESPONSE: '上游接口返回空响应，请尝试重新生成设备ID后重试',
+      DEVICE_REGISTRATION_FAILED: '播放设备注册暂时失败，请稍后重试',
+      ETIMEDOUT: '视频流请求超时，请稍后重试',
+      SECURITY_BLOCKED: '视频源地址未通过安全检查',
+      BYTEVC2_TRANSCODER_UNAVAILABLE: 'ByteVC2 转码器不可用，请重新安装播放器',
+      BYTEVC2_TRANSCODE_FAILED: 'ByteVC2 视频转换失败，请稍后重试',
+      MISSING_MODEL: '暂未获取到该分集播放源，请稍后重试',
+      BUSINESS_REJECTED: '接口暂未提供本集播放信息',
+    };
+    return map[error?.code] || '视频源加载失败，请稍后重试';
+  }
+
   async handleStream(req, res, vid) {
     const admitted = await this.acquireStreamSlot(res);
     if (!admitted) {
@@ -680,8 +694,9 @@ class StreamService {
       }
     }
     const nextVids = [];
-    if (req.query?.next_vids) {
+    if (typeof req.query?.next_vids === 'string' && req.query.next_vids.length <= 1024) {
       for (const v of req.query.next_vids.split(',')) {
+        if (nextVids.length >= 20) break;
         const clean = v.trim();
         if (/^\d{1,30}$/.test(clean) && !nextVids.includes(clean)) nextVids.push(clean);
       }
@@ -825,7 +840,7 @@ class StreamService {
             });
             res.end(JSON.stringify({
               code: effectiveError.code || 'STREAM_ERROR',
-              error: effectiveError.message || '视频源加载失败，请稍后重试',
+              error: this.safeStreamErrorMessage(effectiveError),
             }));
           }
           else res.destroy(effectiveError);
@@ -856,8 +871,9 @@ class StreamService {
       }
       if (res.destroyed) return;
       const nextVids = [];
-      if (req.query?.next_vids) {
+      if (typeof req.query?.next_vids === 'string' && req.query.next_vids.length <= 1024) {
         for (const v of req.query.next_vids.split(',')) {
+          if (nextVids.length >= 20) break;
           const clean = v.trim();
           if (/^\d{1,30}$/.test(clean) && !nextVids.includes(clean)) nextVids.push(clean);
         }
@@ -931,7 +947,7 @@ class StreamService {
         });
         res.end(JSON.stringify({
           code: err.code || 'STREAM_ERROR',
-          error: err.message || '视频源加载失败，请稍后重试',
+          error: this.safeStreamErrorMessage(err),
         }));
       }
     }

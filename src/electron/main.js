@@ -626,19 +626,29 @@ function openMiniWindow(payload = {}) {
 }
 
 function registerMiniIpc() {
+  const isKnownSender = (event) => Boolean(
+    event?.sender && (
+      (mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents) ||
+      (miniWindow && !miniWindow.isDestroyed() && event.sender === miniWindow.webContents)
+    )
+  );
+  const isMiniSender = (event) => Boolean(
+    event?.sender && miniWindow && !miniWindow.isDestroyed() && event.sender === miniWindow.webContents
+  );
+
   ipcMain.handle('mini:open', (event, payload) => {
-    const fromKnownWindow = (mainWindow && event.sender === mainWindow.webContents) ||
-      (miniWindow && event.sender === miniWindow.webContents);
-    if (!fromKnownWindow) return { ok: false, error: '未授权的窗口' };
+    if (!isKnownSender(event)) return { ok: false, error: '未授权的窗口' };
     return openMiniWindow(payload || {});
   });
 
-  ipcMain.handle('mini:close', () => {
+  ipcMain.handle('mini:close', (event) => {
+    if (!isKnownSender(event)) return { ok: false, error: '未授权的窗口' };
     if (miniWindow && !miniWindow.isDestroyed()) miniWindow.close();
     return { ok: true };
   });
 
-  ipcMain.handle('mini:return', async (_event, payload = {}) => {
+  ipcMain.handle('mini:return', async (event, payload = {}) => {
+    if (!isMiniSender(event)) return { ok: false, error: '未授权的窗口' };
     try {
       if (!mainWindow || mainWindow.isDestroyed()) await createWindow();
       if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, error: '主窗口不可用' };
@@ -662,7 +672,10 @@ function registerMiniIpc() {
     }
   });
 
-  ipcMain.on('mini:hide', () => toggleMiniWindow(false));
+  ipcMain.on('mini:hide', (event) => {
+    if (!isKnownSender(event)) return;
+    toggleMiniWindow(false);
+  });
 
   // 小窗定期上报播放进度，供关闭时转发给主窗口
   ipcMain.on('mini:sync-progress', (event, payload) => {
@@ -810,7 +823,7 @@ function setupMenu() {
                 label: '生成新的设备 ID',
                 click: () => {
                   if (mainWindow && !mainWindow.isDestroyed()) {
-                    mainWindow.webContents.executeJavaScript('window.__app?.resetDevice?.()').catch(console.error);
+                    mainWindow.webContents.send('main:reset-device');
                   }
                 }
               },
@@ -856,7 +869,7 @@ function setupMenu() {
           label: '小窗播放当前剧集（摸鱼模式）',
           click: () => {
             if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.executeJavaScript('window.__app?.openMiniPlayer?.()').catch(console.error);
+              mainWindow.webContents.send('main:open-mini');
             }
           }
         },
@@ -896,7 +909,7 @@ function setupMenu() {
           label: '生成新的设备 ID',
           click: () => {
             if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.executeJavaScript('window.__app?.resetDevice?.()').catch(console.error);
+              mainWindow.webContents.send('main:reset-device');
             }
           }
         },

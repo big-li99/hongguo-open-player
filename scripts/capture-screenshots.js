@@ -55,7 +55,7 @@ app.whenReady().then(async () => {
     console.log('2. Capturing search-history.jpg...');
     await win.webContents.executeJavaScript(`
       (() => {
-        const input = document.querySelector('.search-input');
+        const input = document.querySelector('.search-box input');
         if (input) {
           input.focus();
         }
@@ -67,7 +67,7 @@ app.whenReady().then(async () => {
     // Close search dropdown
     await win.webContents.executeJavaScript(`
       (() => {
-        const input = document.querySelector('.search-input');
+        const input = document.querySelector('.search-box input');
         if (input) input.blur();
       })();
     `);

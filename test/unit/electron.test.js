@@ -135,13 +135,15 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`desktop lifecycle and
   assert.equal(mini.bounds.width, 320);
   assert.equal(mini.bounds.height, 180);
   // 老板键隐藏小窗后再唤醒（如点击 Dock / 二次启动），主窗口保持隐藏且恢复显示小窗。
-  ipcListeners.get('mini:hide')();
+  ipcListeners.get('mini:hide')({ sender: new EventEmitter() });
+  assert.equal(mini.isVisible(), true, 'unauthorized sender must not hide mini window');
+  ipcListeners.get('mini:hide')({ sender: mini.webContents });
   assert.equal(mini.isVisible(), false);
   assert.equal(windows[1].isVisible(), false);
   app.emit('activate');
   assert.equal(mini.isVisible(), true);
   assert.equal(windows[1].isVisible(), false);
-  ipcListeners.get('mini:hide')();
+  ipcListeners.get('mini:hide')({ sender: mini.webContents });
   app.emit('second-instance');
   assert.equal(mini.isVisible(), true);
   assert.equal(windows[1].isVisible(), false);

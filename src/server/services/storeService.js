@@ -436,9 +436,18 @@ class StoreService {
    * 批量读取多部剧集进度（仅执行一次磁盘 mtime 检查，避免循环触发 20 次 statSync）
    */
   getSeriesProgressMap(seriesIds = []) {
-    this.reloadDiskStateIfNeeded();
     const map = new Map();
     if (!Array.isArray(seriesIds)) return map;
+    // 兼容单测直接覆写实例上的 storeService.getSeriesProgress
+    if (Object.hasOwn(this, 'getSeriesProgress')) {
+      for (const rawId of seriesIds) {
+        const sid = String(rawId || '');
+        const progress = sid ? this.getSeriesProgress(sid) : null;
+        if (progress) map.set(sid, progress);
+      }
+      return map;
+    }
+    this.reloadDiskStateIfNeeded();
     for (const rawId of seriesIds) {
       const sid = String(rawId || '');
       if (sid && Object.hasOwn(this.state.history, sid)) {

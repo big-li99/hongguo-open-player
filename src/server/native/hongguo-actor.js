@@ -57,13 +57,13 @@ function learnActorGender(name, intro) {
   if (/(?:中国|内地)?女演员|女艺人|女歌手|女模/.test(intro)) {
     if (!KNOWN_FEMALE_ACTORS.has(name) || KNOWN_MALE_ACTORS.has(name)) {
       KNOWN_MALE_ACTORS.delete(name);
-      KNOWN_FEMALE_ACTORS.add(name);
+      if (KNOWN_FEMALE_ACTORS.size < 2000) KNOWN_FEMALE_ACTORS.add(name);
       clearActorSession();
     }
   } else if (/(?:中国|内地)?男演员|男艺人|男歌手|男模/.test(intro)) {
     if (!KNOWN_MALE_ACTORS.has(name) || KNOWN_FEMALE_ACTORS.has(name)) {
       KNOWN_FEMALE_ACTORS.delete(name);
-      KNOWN_MALE_ACTORS.add(name);
+      if (KNOWN_MALE_ACTORS.size < 2000) KNOWN_MALE_ACTORS.add(name);
       clearActorSession();
     }
   }
@@ -279,7 +279,7 @@ function parseWorksPayload(payload, cleanId, { reqOffset = 0, reqCount = 20 } = 
  * @returns {Promise<Object>}
  */
 async function fetchActorRankings({ page = 1, limit = 20, gender = 'all', request = defaultRequest } = {}) {
-  const pageNum = Math.max(1, parseInt(page, 10) || 1);
+  const pageNum = Math.max(1, Math.min(20, parseInt(page, 10) || 1));
   const pageLimit = Math.max(1, Math.min(50, parseInt(limit, 10) || 20));
   const validGender = ['male', 'female'].includes(String(gender).toLowerCase())
     ? String(gender).toLowerCase()
@@ -581,13 +581,20 @@ async function fetchActorWorks(actorId, { count = 20, offset = 0, request = defa
   const totalCount = Number(actorWorkData.total_count) || rawVideos.length;
   const hasMore = !!actorWorkData.has_more && rawVideos.length < totalCount;
 
-  // 写入作品内存缓存
+  // 写入作品内存缓存（有界 LRU，清理过期条目防内存无限增长）
+  for (const [k, v] of worksCache.entries()) {
+    if (v.expiresAt <= now) worksCache.delete(k);
+  }
+  worksCache.delete(cleanId);
   worksCache.set(cleanId, {
     rawVideos,
     totalCount,
     hasMore,
     expiresAt: now + WORKS_CACHE_TTL_MS
   });
+  while (worksCache.size > 64) {
+    worksCache.delete(worksCache.keys().next().value);
+  }
 
   return parseWorksPayload(payload, cleanId, { reqOffset, reqCount });
 }

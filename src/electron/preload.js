@@ -32,6 +32,8 @@ contextBridge.exposeInMainWorld('hongguoDesktop', {
   onMiniState: (callback) => subscribe('main:mini-state', callback),
   onOpenDrama: (callback) => subscribe('main:open-drama', callback),
   onMiniClosed: (callback) => subscribe('main:mini-closed', callback),
+  onMenuResetDevice: (callback) => subscribe('main:reset-device', callback),
+  onMenuOpenMiniPlayer: (callback) => subscribe('main:open-mini', callback),
   // 自动更新 IPC
   getUpdateState: () => ipcRenderer.invoke('update:get-state'),
   checkForUpdates: (options) => ipcRenderer.invoke('update:check', options),

@@ -386,4 +386,16 @@ test('account & sync endpoints require session, validate inputs, and coordinate 
   assert.equal(progRes.status, 200);
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(uploadCalls, 1);
+
+  // /api/stream/:vid validates vid format before acquiring stream slot
+  assert.equal((await apiFetch(`${base}/api/stream/not-a-vid`)).status, 400);
+
+  // DELETE /api/history/:seriesId and DELETE /api/history
+  const delOne = await apiFetch(`${base}/api/history/${seriesId}`, { method: 'DELETE' });
+  assert.equal(delOne.status, 200);
+  const delData = await delOne.json();
+  assert.equal(delData.removed, true);
+  assert.equal((await apiFetch(`${base}/api/history/bad-id`, { method: 'DELETE' })).status, 400);
+  const delAll = await apiFetch(`${base}/api/history`, { method: 'DELETE' });
+  assert.equal(delAll.status, 200);
 });

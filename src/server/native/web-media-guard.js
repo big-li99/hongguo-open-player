@@ -53,9 +53,25 @@ function isTrustedMediaDomain(hostname) {
   return /(^|\.)(hongguoduanju\.com|fqnovel\.com|fqnovelpic\.com|qznovelvod\.com|fqnovelvod\.com|douyinvod\.com|bytecdn\.cn|byteimg\.com|snssdk\.com|pstatp\.com|volces\.com|ibytedtos\.com|bytedance\.com|novelquickapp\.com)$/i.test(host);
 }
 
+const localOnlyBlocked = new BlockList();
+for (const [address, prefix] of [['127.0.0.0', 8], ['0.0.0.0', 8], ['169.254.0.0', 16]]) {
+  localOnlyBlocked.addSubnet(address, prefix, 'ipv4');
+}
+for (const [address, prefix] of [
+  ['::1', 128], ['::', 128], ['fe80::', 10],
+  ['::ffff:127.0.0.0', 104], ['::ffff:0.0.0.0', 104], ['::ffff:169.254.0.0', 112],
+]) {
+  localOnlyBlocked.addSubnet(address, prefix, 'ipv6');
+}
+
 function isLoopbackOrUnspecified(address) {
   if (typeof address !== 'string') return true;
-  return address === '127.0.0.1' || address === '::1' || address === '0.0.0.0' || address === '::' || address === 'localhost';
+  const cleaned = address.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!cleaned || cleaned === 'localhost') return true;
+  const family = isIP(cleaned);
+  if (family === 4) return localOnlyBlocked.check(cleaned, 'ipv4');
+  if (family === 6) return localOnlyBlocked.check(cleaned, 'ipv6');
+  return true;
 }
 
 function isFakeIpAddress(address) {
