@@ -88,16 +88,16 @@
   }
 
   function render(stage, cmt) {
-    cmt.node.style[transform] = 'translate(' + cmt.x + 'px,' + cmt.y + 'px)';
+    cmt.node.style[transform] = 'translate3d(' + cmt.x + 'px,' + cmt.y + 'px,0)';
   }
 
   /* eslint no-invalid-this: 0 */
   function remove(stage, cmt) {
-    stage.removeChild(cmt.node);
-    /* istanbul ignore else */
-    if (!this.media) {
-      cmt.node = null;
+    if (cmt.node && cmt.node.parentNode === stage) {
+      stage.removeChild(cmt.node);
     }
+    // 无论是否绑定 media，离屏后都释放 DOM 节点引用，避免长剧集堆积大量游离节点
+    cmt.node = null;
   }
 
   var domEngine = {
@@ -189,6 +189,7 @@
     var that = this;
     var ct = this.media ? this.media.currentTime : now() / 1000;
     if (cmt.mode === 'rtl') {
+      if (!cmt.height || cmt.height <= 0 || !this._.height) return null;
       var duration = this._.duration;
       var width = this._.width;
       var start = this.media ? cmt.time : cmt._utc;

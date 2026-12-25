@@ -1862,3 +1862,86 @@ test('account modal polls QR login, syncs manually, logs out, and differentiates
   state.onPause();
   assert.equal(savedBodies.at(-1).sync_immediate, true);
 });
+
+test('theater shortcuts ignore modifier keys and open modals; focus is not hijacked while a modal is open', () => {
+  const listeners = new Map();
+  const docListeners = new Map();
+  const state = client(async () => response({}), {
+    window: {
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      removeEventListener() {},
+      scrollTo() {},
+    },
+    document: {
+      documentElement: { classList: { add() {} } },
+      addEventListener(type, fn) { docListeners.set(type, fn); },
+      removeEventListener() {},
+      querySelector: () => ({ focus() {} }),
+    },
+  });
+  state.mountForTest();
+  state.viewMode.value = 'theater';
+  let toggled = 0;
+  state.videoEl.value = { paused: true, muted: false, play: async () => { toggled++; }, pause() { toggled++; } };
+
+  const keydown = listeners.get('keydown');
+  const focusin = docListeners.get('focusin');
+
+  // Modifier keys (Cmd+M, Ctrl+Space) must NOT trigger theater shortcuts
+  let prevented = false;
+  keydown({ key: 'm', metaKey: true, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(state.isMuted.value, false);
+
+  // Open About modal: Space must not toggle play, and focusin must not blur modal buttons
+  state.showAboutModal.value = true;
+  keydown({ code: 'Space', key: ' ', preventDefault() { prevented = true; } });
+  assert.equal(toggled, 0);
+
+  let blurred = false;
+  focusin({ target: { tagName: 'BUTTON', blur() { blurred = true; } } });
+  assert.equal(blurred, false, 'modal button focus must not be hijacked in theater mode');
+});
+
+test('history card deletion, clear all history, unfavorite card, and next-season end prompt work cleanly', async () => {
+  const calls = [];
+  const state = client(async (url, opts) => {
+    calls.push({ url, method: opts?.method || 'GET' });
+    return response({ success: true });
+  });
+  state.currentDramas.value = [
+    { series_id: '1001', series_title: '短剧一', cover: 'https://img.example/1.jpg' },
+    { series_id: '1002', series_title: '短剧二', cover: 'https://img.example/2.jpg' },
+  ];
+
+  // Single history delete
+  await state.removeHistoryCard(state.currentDramas.value[0], { stopPropagation() {} });
+  assert.deepEqual(calls.at(-1), { url: '/api/history/1001', method: 'DELETE' });
+  assert.equal(state.currentDramas.value.length, 1);
+
+  // Clear all history requires two clicks (confirm step)
+  await state.clearAllHistory();
+  assert.equal(state.confirmClearHistory.value, true);
+  assert.equal(state.currentDramas.value.length, 1);
+  await state.clearAllHistory();
+  assert.deepEqual(calls.at(-1), { url: '/api/history', method: 'DELETE' });
+  assert.equal(state.currentDramas.value.length, 0);
+
+  // Unfavorite from favorites grid
+  state.currentDramas.value = [{ series_id: '2001', series_title: '收藏剧' }];
+  await state.unfavoriteCard(state.currentDramas.value[0], { stopPropagation() {} });
+  assert.deepEqual(calls.at(-1), { url: '/api/favorites/toggle', method: 'POST' });
+  assert.equal(state.currentDramas.value.length, 0);
+
+  // Multi-season end prompt on final episode
+  state.activeSeries.value = { series_id: '3001', series_title: '逆袭 第1季' };
+  state.activeEpisodes.value = [{ vid: '11', vid_index: 1 }, { vid: '12', vid_index: 2 }];
+  state.activeEpisodeIndex.value = 2;
+  state.relatedSeasons.value = [
+    { series_id: '3001', series_title: '逆袭 第1季' },
+    { series_id: '3002', series_title: '逆袭 第2季' },
+  ];
+  state.onEnded();
+  assert.equal(state.showNextSeasonPrompt.value, true);
+  assert.equal(state.nextSeasonCandidate.value.series_id, '3002');
+});

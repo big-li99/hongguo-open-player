@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const electron = require('electron');
 const { app, BrowserWindow, Menu, shell, dialog, ipcMain, globalShortcut, screen } = electron;
+const fs = require('node:fs');
 const path = require('path');
 const { AppUpdater } = require('./updater');
 
@@ -19,6 +20,8 @@ const MINI_MIN_HEIGHT = 124;
 let mainWindow = null;
 let miniWindow = null;
 let miniLastProgress = null; // 小窗最后一次上报的播放进度
+let miniReturningToMain = false;
+let miniActiveSeriesId = '';
 let mainWindowHiddenForMini = false;
 let appQuitting = false;
 let appBaseUrl = '';
@@ -26,12 +29,79 @@ let bossKeyRegistered = false;
 let miniFitApplied = false;
 let miniUserResized = false;
 let miniProgrammaticResize = 0;
+let windowStateCache = null;
+let windowStateSaveTimer = null;
 let serverInstance = null;
 let serverStart = null;
 let windowCreation = null;
 let appUpdater = null;
 let autoCheckScheduled = false;
 let autoCheckTimer = null;
+
+function getWindowStatePath() {
+  try {
+    return path.join(app.getPath('userData'), 'data', 'window_state.json');
+  } catch (_) {
+    return '';
+  }
+}
+
+function loadWindowState() {
+  if (windowStateCache) return windowStateCache;
+  windowStateCache = {};
+  if (process.env.NODE_ENV === 'test') return windowStateCache;
+  const filePath = getWindowStatePath();
+  if (!filePath) return windowStateCache;
+  try {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        windowStateCache = parsed;
+      }
+    }
+  } catch (_) {}
+  return windowStateCache;
+}
+
+function scheduleSaveWindowState(key, patch) {
+  if (process.env.NODE_ENV === 'test') return;
+  const state = loadWindowState();
+  state[key] = { ...(state[key] || {}), ...patch };
+  if (windowStateSaveTimer) clearTimeout(windowStateSaveTimer);
+  windowStateSaveTimer = setTimeout(() => {
+    windowStateSaveTimer = null;
+    const filePath = getWindowStatePath();
+    if (!filePath) return;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const tmp = `${filePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, filePath);
+    } catch (_) {}
+  }, 300);
+  windowStateSaveTimer.unref?.();
+}
+
+function clampBoundsToDisplays(saved, minWidth, minHeight) {
+  if (!saved || typeof saved !== 'object') return null;
+  const width = Math.round(Number(saved.width) || 0);
+  const height = Math.round(Number(saved.height) || 0);
+  if (width < minWidth || height < minHeight) return null;
+  const x = Number(saved.x);
+  const y = Number(saved.y);
+  const hasPos = Number.isFinite(x) && Number.isFinite(y);
+  const display = hasPos && typeof screen?.getDisplayMatching === 'function'
+    ? screen.getDisplayMatching({ x: Math.round(x), y: Math.round(y), width, height })
+    : (typeof screen?.getPrimaryDisplay === 'function' ? screen.getPrimaryDisplay() : null);
+  const area = display?.workArea;
+  if (!area) return { width, height, ...(hasPos ? { x: Math.round(x), y: Math.round(y) } : {}) };
+  const clampedWidth = Math.min(width, Math.max(minWidth, area.width));
+  const clampedHeight = Math.min(height, Math.max(minHeight, area.height));
+  if (!hasPos) return { width: clampedWidth, height: clampedHeight };
+  const clampedX = Math.max(area.x, Math.min(Math.round(x), area.x + area.width - clampedWidth));
+  const clampedY = Math.max(area.y, Math.min(Math.round(y), area.y + area.height - clampedHeight));
+  return { x: clampedX, y: clampedY, width: clampedWidth, height: clampedHeight };
+}
 
 function getRunningAppVersion() {
   try {
@@ -138,9 +208,12 @@ async function buildWindow() {
 
   // 2. 创建原生跨平台桌面窗口 (macOS / Windows / Linux)
   const isMac = process.platform === 'darwin';
+  const savedMain = loadWindowState().main;
+  const restoredMainBounds = clampBoundsToDisplays(savedMain, 960, 640);
   const windowOptions = {
-    width: 1280,
-    height: 840,
+    width: restoredMainBounds?.width || 1280,
+    height: restoredMainBounds?.height || 840,
+    ...(restoredMainBounds && Number.isFinite(restoredMainBounds.x) ? { x: restoredMainBounds.x, y: restoredMainBounds.y } : {}),
     minWidth: 960,
     minHeight: 640,
     title: '红果开源播放器',
@@ -167,14 +240,32 @@ async function buildWindow() {
       : path.join(__dirname, '../client/assets/app-icon.png');
     if (process.platform === 'win32') {
       windowOptions.titleBarStyle = 'hidden';
-      windowOptions.titleBarOverlay = { color: '#14171f', symbolColor: '#ffffff', height: 40 };
+      windowOptions.titleBarOverlay = { color: '#14171f', symbolColor: '#ffffff', height: 60 };
     }
   }
 
   const window = new BrowserWindow(windowOptions);
   mainWindow = window;
   const appUrl = appBaseUrl;
-  window.once('ready-to-show', () => window.show());
+  const persistMainBounds = () => {
+    if (window.isDestroyed?.() || window.isMinimized?.() || window.isFullScreen?.()) return;
+    if (typeof window.isMaximized === 'function' && window.isMaximized()) {
+      scheduleSaveWindowState('main', { maximized: true });
+      return;
+    }
+    const b = window.getBounds?.();
+    if (b && b.width >= 960 && b.height >= 640) {
+      scheduleSaveWindowState('main', { x: b.x, y: b.y, width: b.width, height: b.height, maximized: false });
+    }
+  };
+  window.on('resize', persistMainBounds);
+  window.on('move', persistMainBounds);
+  window.on('maximize', () => scheduleSaveWindowState('main', { maximized: true }));
+  window.on('unmaximize', persistMainBounds);
+  window.once('ready-to-show', () => {
+    if (savedMain?.maximized && typeof window.maximize === 'function') window.maximize();
+    window.show();
+  });
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/.test(url)) shell.openExternal(url).catch(console.error);
     return { action: 'deny' };
@@ -227,6 +318,8 @@ const GITHUB_REPO_URL = 'https://github.com/big-li99/hongguo-open-player';
 // ==================== 摸鱼小窗 (置顶迷你播放器) ====================
 
 function miniWindowBounds() {
+  const restored = clampBoundsToDisplays(loadWindowState().mini, MINI_MIN_WIDTH, MINI_MIN_HEIGHT);
+  if (restored && Number.isFinite(restored.x)) return restored;
   const display = mainWindow && !mainWindow.isDestroyed()
     ? screen.getDisplayMatching(mainWindow.getBounds())
     : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
@@ -406,19 +499,32 @@ function notifyMainMiniState(active, closedPayload) {
 
 function openMiniWindow(payload = {}) {
   if (!appBaseUrl) return { ok: false, error: '播放服务尚未就绪' };
+  const nextSeriesId = String(payload.seriesId || '').trim();
   miniLastProgress = {
-    seriesId: payload.seriesId || '',
+    seriesId: nextSeriesId,
     seriesTitle: payload.seriesTitle || '',
     episodeIndex: payload.episodeIndex,
     positionSec: payload.positionSec || 0
   };
+  miniReturningToMain = false;
   if (miniWindow && !miniWindow.isDestroyed()) {
+    if (nextSeriesId && nextSeriesId !== miniActiveSeriesId) {
+      miniFitApplied = false;
+      miniUserResized = false;
+    }
+    miniActiveSeriesId = nextSeriesId;
+    if (typeof payload.opacity === 'number' && typeof miniWindow.setOpacity === 'function') {
+      miniWindow.setOpacity(Math.min(1, Math.max(0.3, payload.opacity)));
+    }
+    if (typeof miniWindow.setContentProtection === 'function') {
+      miniWindow.setContentProtection(payload.protect !== false);
+    }
     miniWindow.webContents.send('mini:play', payload);
     if (!miniWindow.isVisible()) miniWindow.show();
     hideMainWindowForMini();
     miniWindow.focus();
     notifyMainMiniState(true);
-    return { ok: true, reused: true };
+    return { ok: true, reused: true, bossKeyRegistered };
   }
 
   const mini = new BrowserWindow({
@@ -447,6 +553,7 @@ function openMiniWindow(payload = {}) {
     }
   });
   miniWindow = mini;
+  miniActiveSeriesId = nextSeriesId;
   miniFitApplied = false;
   miniUserResized = false;
   miniProgrammaticResize = 0;
@@ -470,19 +577,36 @@ function openMiniWindow(payload = {}) {
   };
   mini.webContents.on('will-navigate', guardNavigation);
   mini.webContents.on('will-redirect', guardNavigation);
+  mini.webContents.on('render-process-gone', (_event, details) => {
+    if (details?.reason === 'clean-exit') return;
+    console.error('Mini window renderer crashed:', details?.reason);
+    if (!mini.isDestroyed()) mini.destroy();
+  });
+  const persistMiniBounds = () => {
+    if (mini.isDestroyed?.()) return;
+    const b = mini.getBounds?.();
+    if (b && b.width >= MINI_MIN_WIDTH && b.height >= MINI_MIN_HEIGHT) {
+      scheduleSaveWindowState('mini', { x: b.x, y: b.y, width: b.width, height: b.height });
+    }
+  };
+  mini.on('move', persistMiniBounds);
   mini.once('ready-to-show', () => {
     mini.show();
     hideMainWindowForMini();
     mini.focus();
     // 用户手动缩放后不再自动贴合画面比例。
     mini.on('resize', () => {
+      persistMiniBounds();
       if (miniProgrammaticResize > 0) return;
       miniUserResized = true;
     });
   });
   mini.on('closed', () => {
-    const lastProgress = miniLastProgress;
+    const returning = miniReturningToMain;
+    miniReturningToMain = false;
+    const lastProgress = returning ? null : miniLastProgress;
     miniLastProgress = null;
+    miniActiveSeriesId = '';
     if (miniWindow === mini) miniWindow = null;
     unregisterBossKey();
     restoreMainWindowAfterMini();
@@ -490,11 +614,15 @@ function openMiniWindow(payload = {}) {
   });
   mini.loadURL(buildMiniUrl(payload)).catch(error => {
     console.error('Mini window failed to load:', error);
+    if (miniWindow === mini) miniWindow = null;
+    if (!mini.isDestroyed()) mini.destroy();
+    unregisterBossKey();
     restoreMainWindowAfterMini();
+    notifyMainMiniState(false);
   });
   registerBossKey();
   notifyMainMiniState(true);
-  return { ok: true, reused: false };
+  return { ok: true, reused: false, bossKeyRegistered };
 }
 
 function registerMiniIpc() {
@@ -515,6 +643,8 @@ function registerMiniIpc() {
       if (!mainWindow || mainWindow.isDestroyed()) await createWindow();
       if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, error: '主窗口不可用' };
       mainWindowHiddenForMini = false;
+      miniReturningToMain = true;
+      miniLastProgress = payload;
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
       mainWindow.focus();
@@ -526,6 +656,7 @@ function registerMiniIpc() {
       if (miniWindow && !miniWindow.isDestroyed()) miniWindow.close();
       return { ok: true };
     } catch (error) {
+      miniReturningToMain = false;
       console.error('Return to main window failed:', error);
       return { ok: false, error: '返回主窗口失败' };
     }

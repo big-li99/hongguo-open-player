@@ -495,6 +495,7 @@ const app = createApp({
     const danmakuStatus = ref('');
     let danmakuKey = '';
     let danmakuRequest = 0;
+    let danmakuAbortController = null;
     async function loadDanmaku(force = false) {
       const vid = activeEpisodes.value.find(e => e.vid_index === activeEpisodeIndex.value)?.vid;
       const seriesId = activeSeries.value?.series_id;
@@ -502,18 +503,23 @@ const app = createApp({
       if (!danmakuEnabled.value || !vid || !seriesId || (!force && key === danmakuKey)) return;
       danmakuKey = key;
       const request = ++danmakuRequest;
+      danmakuAbortController?.abort();
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      danmakuAbortController = controller;
       danmakuItems.value = [];
       refreshDanmakuEngine();
       danmakuStatus.value = '弹幕加载中';
       try {
-        const response = await fetch(`/api/danmaku/${encodeURIComponent(seriesId)}/${encodeURIComponent(vid)}${force ? '?fresh=1' : ''}`);
+        const fetchOpts = controller ? { signal: controller.signal } : undefined;
+        const response = await fetch(`/api/danmaku/${encodeURIComponent(seriesId)}/${encodeURIComponent(vid)}${force ? '?fresh=1' : ''}`, fetchOpts);
         if (!response.ok) throw new Error('请求失败');
         const data = await response.json();
         if (request !== danmakuRequest) return;
         danmakuItems.value = Array.isArray(data.items) ? data.items : [];
         refreshDanmakuEngine();
         danmakuStatus.value = data.notice || (data.success ? `弹幕 ${danmakuItems.value.length} 条` : '弹幕加载失败');
-      } catch (_) {
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
         if (request === danmakuRequest) danmakuStatus.value = '弹幕加载失败';
       }
     }
@@ -521,7 +527,7 @@ const app = createApp({
       danmakuEnabled.value = !danmakuEnabled.value;
       savePreferences({ danmakuEnabled: danmakuEnabled.value });
       if (danmakuEnabled.value) { loadDanmaku(true); nextTick(startDanmakuAnimation); }
-      else { stopDanmakuAnimation(); danmakuRequest++; danmakuKey = ''; danmakuItems.value = []; }
+      else { stopDanmakuAnimation(); danmakuAbortController?.abort(); danmakuRequest++; danmakuKey = ''; danmakuItems.value = []; }
     }
     // 全剧统一点赞数档位，500 赞及以上使用最高热度颜色。
     function danmakuColor(item) {
@@ -532,7 +538,7 @@ const app = createApp({
       if (likes >= 1) return '#a8dcff';
       return '#ffffff';
     }
-    watch([danmakuLayer, videoEl, danmakuRows, danmakuSpeed, danmakuLikesPriority], refreshDanmakuEngine, { flush: 'post' });
+    watch([danmakuLayer, videoEl, danmakuRows, danmakuLikesPriority], refreshDanmakuEngine, { flush: 'post' });
     const showAboutModal = ref(false);
     const appVersion = ref('');
     const showShortcutsModal = ref(false);
@@ -1269,8 +1275,73 @@ const app = createApp({
       } catch (_) {}
     }
 
+    let catalogAbortController = null;
+    const confirmClearHistory = ref(false);
+    let confirmClearHistoryTimer = null;
+
+    async function removeHistoryCard(drama, event) {
+      event?.stopPropagation?.();
+      const sid = drama?.series_id;
+      if (!sid) return;
+      try {
+        const response = await fetch(`/api/history/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+        if (!response.ok) throw new Error('删除失败');
+        currentDramas.value = currentDramas.value.filter(item => item.series_id !== sid);
+        notify('已从本地观看历史移除');
+      } catch (_) {
+        notify('移除观看历史失败');
+      }
+    }
+
+    async function clearAllHistory() {
+      if (!confirmClearHistory.value) {
+        confirmClearHistory.value = true;
+        clearTimeout(confirmClearHistoryTimer);
+        confirmClearHistoryTimer = setTimeout(() => { confirmClearHistory.value = false; }, 4000);
+        return;
+      }
+      confirmClearHistory.value = false;
+      clearTimeout(confirmClearHistoryTimer);
+      try {
+        const response = await fetch('/api/history', { method: 'DELETE' });
+        if (!response.ok) throw new Error('清空失败');
+        currentDramas.value = [];
+        notify('已清空本地观看历史');
+      } catch (_) {
+        notify('清空观看历史失败');
+      }
+    }
+
+    async function unfavoriteCard(drama, event) {
+      event?.stopPropagation?.();
+      const sid = drama?.series_id;
+      if (!sid) return;
+      try {
+        const response = await fetch('/api/favorites/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            series_id: sid,
+            series_title: drama.series_title || '',
+            cover: drama.cover || '',
+            episode_count: drama.episode_count || 0,
+          }),
+        });
+        if (!response.ok) throw new Error('操作失败');
+        currentDramas.value = currentDramas.value.filter(item => item.series_id !== sid);
+        if (activeSeries.value?.series_id === sid) isFavorited.value = false;
+        notify('已取消收藏');
+      } catch (_) {
+        notify('取消收藏失败');
+      }
+    }
+
     async function loadCatalog() {
       const request = ++catalogRequest;
+      confirmClearHistory.value = false;
+      catalogAbortController?.abort();
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      catalogAbortController = controller;
       loadingCatalog.value = true;
       catalogError.value = null;
       loadingMoreRecommend.value = false;
@@ -1289,7 +1360,8 @@ const app = createApp({
         } else {
           url = `/api/catalog?category=${tab}&page=${currentPage.value}`;
         }
-        const response = await fetch(url);
+        const fetchOpts = controller ? { signal: controller.signal } : undefined;
+        const response = await fetch(url, fetchOpts);
         if (!response.ok) throw new Error(`加载失败 (${response.status})`);
         const data = await response.json();
         if (request !== catalogRequest) return;
@@ -1324,7 +1396,7 @@ const app = createApp({
           hasMore.value = !!data.hasMore;
         }
       } catch (err) {
-        if (request !== catalogRequest) return;
+        if (err?.name === 'AbortError' || request !== catalogRequest) return;
         console.error('加载短剧列表失败:', err);
         catalogError.value = err.message || '加载短剧列表失败，请重试';
         currentDramas.value = [];
@@ -1818,6 +1890,8 @@ const app = createApp({
     }
 
     function onAvatarError(e) {
+      if (!e?.target) return;
+      e.target.onerror = null;
       e.target.src = '/assets/app-icon.png';
     }
 
@@ -2063,13 +2137,32 @@ const app = createApp({
 
     // ================= 沉浸式剧场与播放逻辑 =================
 
+    const showNextSeasonPrompt = ref(false);
+    const nextSeasonCandidate = computed(() => {
+      if (!activeSeries.value || !Array.isArray(relatedSeasons.value) || relatedSeasons.value.length < 2) return null;
+      const idx = relatedSeasons.value.findIndex(s => String(s.series_id) === String(activeSeries.value.series_id));
+      if (idx < 0 || idx + 1 >= relatedSeasons.value.length) return null;
+      return relatedSeasons.value[idx + 1];
+    });
+
+    function playNextSeason() {
+      const next = nextSeasonCandidate.value;
+      if (!next) return;
+      showNextSeasonPrompt.value = false;
+      selectSeason(next);
+    }
+
     function resetPlayback() {
+      showNextSeasonPrompt.value = false;
+      clearTimeout(videoClickTimer);
+      videoClickTimer = null;
       bytevc2Session?.stop();
       bytevc2Session = null;
       bytevc2Fallback = null;
       bytevc2FallbackActive = false;
       runtimeHevcFallbackTriggered = false;
       lastNearEndPrefetch = 0;
+      danmakuAbortController?.abort();
       stopDanmakuAnimation();
       danmakuKey = '';
       progressReady = false;
@@ -2353,7 +2446,11 @@ const app = createApp({
             notify(result.error || '小窗打开失败');
           } else {
             miniWindowActive.value = true;
-            notify(`已切换到置顶小窗 · ${bossKeyHint} 一键隐藏`);
+            if (result?.bossKeyRegistered === false) {
+              notify(`已切换到置顶小窗（老板键 ${bossKeyHint} 与其他软件冲突，可点击顶部👁隐藏）`);
+            } else {
+              notify(`已切换到置顶小窗 · ${bossKeyHint} 一键隐藏`);
+            }
           }
         } catch (err) {
           console.error('小窗打开失败:', err);
@@ -2672,8 +2769,27 @@ const app = createApp({
       }
     }
 
+    function handleMiniWheel(e) {
+      if (!isMiniMode || !videoEl.value) return;
+      const delta = e.deltaY < 0 ? 0.05 : -0.05;
+      const next = Math.max(0, Math.min(1, Math.round((Number(volume.value) + delta) * 100) / 100));
+      volume.value = next;
+      isMuted.value = next === 0;
+      videoEl.value.volume = next;
+      videoEl.value.muted = isMuted.value;
+      savePreferences({ volume: next, isMuted: isMuted.value });
+      showOSD(isMuted.value ? '静音' : `音量 ${Math.round(next * 100)}%`);
+    }
+
     function onEnded(event) {
       if (event && event.target !== videoEl.value) return;
+      if (activeEpisodeIndex.value >= activeEpisodes.value.length) {
+        if (nextSeasonCandidate.value) {
+          showNextSeasonPrompt.value = true;
+          showOSD(`本季已完结，可继续观看《${nextSeasonCandidate.value.series_title}》`);
+        }
+        return;
+      }
       console.log('[Player] 本集播放完成，正在无感自动切入下一集...');
       playNextEpisode();
     }
@@ -2904,7 +3020,22 @@ const app = createApp({
         }
       }
 
+      function hasAnyModalOpen() {
+        return Boolean(
+          showDramaDetailModal.value ||
+          showSeasonsModal.value ||
+          activeActor.value ||
+          showShortcutsModal.value ||
+          showAboutModal.value ||
+          showUpdateModal.value ||
+          showAccountModal.value
+        );
+      }
+
       if (viewMode.value === 'theater') {
+        if (hasAnyModalOpen()) return;
+        // 避免拦截 Cmd/Ctrl/Alt 系统或浏览器组合键（如 Cmd+M/F/P/J）
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
         resetControlsTimer();
         const isSpace = e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar' || e.key?.toLowerCase() === 'k';
         if (isSpace) {
@@ -2941,10 +3072,11 @@ const app = createApp({
           e.preventDefault();
           e.target?.blur?.();
           toggleFullscreen();
-        } else if (e.key?.toLowerCase() === 'p' && !isMiniMode) {
+        } else if (e.key?.toLowerCase() === 'p') {
           e.preventDefault();
           e.target?.blur?.();
-          openMiniPlayer();
+          if (isMiniMode) returnToMainWindow();
+          else openMiniPlayer();
         } else if (e.key?.toLowerCase() === 'h' && isMiniMode) {
           e.preventDefault();
           e.target?.blur?.();
@@ -2958,9 +3090,21 @@ const app = createApp({
       }
     }
 
+    function isAnyModalOpen() {
+      return Boolean(
+        showDramaDetailModal.value ||
+        showSeasonsModal.value ||
+        activeActor.value ||
+        showShortcutsModal.value ||
+        showAboutModal.value ||
+        showUpdateModal.value ||
+        showAccountModal.value
+      );
+    }
+
     function handleGlobalPointerDown(e) {
       if (showDanmakuSettings.value && !e.target?.closest?.('.danmaku-control')) showDanmakuSettings.value = false;
-      if (viewMode.value !== 'theater') return;
+      if (viewMode.value !== 'theater' || isAnyModalOpen()) return;
       if (isTextEditingTarget(e.target) || e.target?.closest?.('.search-box')) return;
       const btn = e.target?.closest?.('button');
       if (btn) {
@@ -2969,7 +3113,7 @@ const app = createApp({
     }
 
     function handleGlobalFocusIn(e) {
-      if (viewMode.value !== 'theater') return;
+      if (viewMode.value !== 'theater' || isAnyModalOpen()) return;
       if (isTextEditingTarget(e.target) || e.target?.closest?.('.search-box')) return;
       // 避免控制按钮、全屏按钮、选集方块或滑块截留焦点，保持焦点常驻在播放器主体上
       if (e.target?.tagName === 'BUTTON' || (e.target?.tagName === 'INPUT' && e.target.type === 'range') || e.target?.tagName === 'SELECT') {
@@ -2983,7 +3127,7 @@ const app = createApp({
       if (showAppMenu.value && !e.target?.closest?.('.header-menu-container')) {
         showAppMenu.value = false;
       }
-      if (viewMode.value !== 'theater') return;
+      if (viewMode.value !== 'theater' || isAnyModalOpen()) return;
       if (isTextEditingTarget(e.target) || e.target?.closest?.('.search-box')) return;
       const btn = e.target?.closest?.('button');
       if (btn) {
@@ -2993,6 +3137,15 @@ const app = createApp({
     }
 
     const onPageHide = () => saveProgressNow({ immediate: true });
+    const onMiniPageHide = () => {
+      if (!activeSeries.value) return;
+      window.hongguoDesktop?.notifyProgress?.({
+        seriesId: activeSeries.value.series_id,
+        seriesTitle: activeSeries.value.series_title || '',
+        episodeIndex: activeEpisodeIndex.value,
+        positionSec: Number(currentTime.value) || 0
+      });
+    };
 
     onMounted(() => {
       if (!isMiniMode) {
@@ -3014,15 +3167,7 @@ const app = createApp({
       window.addEventListener('pagehide', onPageHide);
       if (isMiniMode) {
         // 小窗关闭前把最新进度通知给主进程，让主窗口 UI 能同步
-        window.addEventListener('pagehide', () => {
-          if (!activeSeries.value) return;
-          window.hongguoDesktop?.notifyProgress?.({
-            seriesId: activeSeries.value.series_id,
-            seriesTitle: activeSeries.value.series_title || '',
-            episodeIndex: activeEpisodeIndex.value,
-            positionSec: Number(currentTime.value) || 0
-          });
-        });
+        window.addEventListener('pagehide', onMiniPageHide);
       }
       document.addEventListener?.('fullscreenchange', fullscreenChanged);
 
@@ -3035,7 +3180,7 @@ const app = createApp({
           hostUnsubscribers.push(window.hongguoDesktop.onMiniState?.(active => {
             miniWindowActive.value = Boolean(active);
           }));
-          const handleDramaSync = payload => {
+          const handleDramaSync = (payload, shouldResume = false) => {
             if (!payload?.seriesId) return;
             miniWindowActive.value = false;
             toastText.value = '';
@@ -3052,6 +3197,9 @@ const app = createApp({
                   try { videoEl.value.currentTime = targetPos; } catch (_) {}
                   currentTime.value = targetPos;
                 }
+                if (shouldResume && typeof videoEl.value.play === 'function') {
+                  videoEl.value.play().catch(() => {});
+                }
               }
             } else {
               openTheater(
@@ -3060,9 +3208,9 @@ const app = createApp({
               );
             }
           };
-          // 小窗直接关闭时，把小窗最后的进度同步回主窗口
-          hostUnsubscribers.push(window.hongguoDesktop.onMiniClosed?.(handleDramaSync));
-          hostUnsubscribers.push(window.hongguoDesktop.onOpenDrama?.(handleDramaSync));
+          // 小窗直接关闭时同步进度，主动返回主窗口时同时无缝续播
+          hostUnsubscribers.push(window.hongguoDesktop.onMiniClosed?.(payload => handleDramaSync(payload, false)));
+          hostUnsubscribers.push(window.hongguoDesktop.onOpenDrama?.(payload => handleDramaSync(payload, true)));
           if (window.hongguoDesktop.onUpdateState) {
             hostUnsubscribers.push(window.hongguoDesktop.onUpdateState(applyUpdateStateSnapshot));
           }
@@ -3093,6 +3241,8 @@ const app = createApp({
 
     onUnmounted(() => {
       stopQrPolling();
+      catalogAbortController?.abort();
+      danmakuAbortController?.abort();
       bytevc2Session?.stop();
       stopDanmakuAnimation();
       hostUnsubscribers.splice(0).forEach(unsubscribe => { try { unsubscribe?.(); } catch (_) {} });
@@ -3102,8 +3252,10 @@ const app = createApp({
       document.removeEventListener?.('pointerdown', handleGlobalPointerDown, true);
       document.removeEventListener?.('focusin', handleGlobalFocusIn);
       window.removeEventListener('pagehide', onPageHide);
+      if (isMiniMode) window.removeEventListener('pagehide', onMiniPageHide);
       document.removeEventListener?.('fullscreenchange', fullscreenChanged);
       clearTimeout(toastTimer); clearTimeout(osdTimer);
+      clearTimeout(titleCopiedTimer); clearTimeout(videoClickTimer); clearTimeout(confirmClearHistoryTimer);
       setControlsHidden(false);
       clearTimeout(controlsHideTimer);
       if (navigator.mediaSession) for (const name of ['play', 'pause', 'previoustrack', 'nexttrack']) {
@@ -3117,8 +3269,10 @@ const app = createApp({
       toastText, osdMessage, sidebarOpen, isScrubbing, previewTime, previewPercent, showPreview,
       isFullscreen, isControlsHidden, resetControlsTimer, clearControlsTimer, setControlsHidden, handleWindowMouseMove,
       isMiniMode, miniPinned, miniProtection, miniOpacity, bossKeyHint,
-      openMiniPlayer, closeMiniPlayer, hideMiniPlayer, returnToMainWindow,
+      openMiniPlayer, closeMiniPlayer, hideMiniPlayer, returnToMainWindow, handleMiniWheel,
       toggleMiniProtection, cycleMiniOpacity, toggleMiniPin, cycleMiniSpeed, toggleMiniDanmaku, handleMiniVideoClick, refitMiniWindow,
+      confirmClearHistory, removeHistoryCard, clearAllHistory, unfavoriteCard,
+      showNextSeasonPrompt, nextSeasonCandidate, playNextSeason,
       previewSeek, seekFromSlider, startScrubbing, finishScrubbing,
       viewMode,
       currentTab,

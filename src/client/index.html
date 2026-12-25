@@ -9,7 +9,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png">
 </head>
 <body class="dark-theme">
-  <div id="app">
+  <div id="app" v-cloak>
     <!-- 顶部导航栏 -->
     <header v-if="!isMiniMode" class="app-header">
       <div class="header-left">
@@ -321,6 +321,14 @@
             </span>
           </div>
           <div class="history-sync-actions">
+            <button
+              v-if="currentDramas.length > 0"
+              class="history-sync-btn is-danger"
+              @click="clearAllHistory"
+              title="仅清空本地观看历史（不会删除手机端记录）"
+            >
+              {{ confirmClearHistory ? '确认清空本地历史？' : '🗑 清空历史' }}
+            </button>
             <button v-if="!accountStatus.logged_in || accountNeedsRelogin" class="history-sync-btn is-primary" @click="openAccountModal">
               {{ accountNeedsRelogin ? '重新扫码' : '扫码同步' }}
             </button>
@@ -370,10 +378,24 @@
             @click="openTheater(drama)"
           >
             <div class="card-cover-wrapper">
-              <img :src="drama.cover" :alt="drama.series_title" loading="lazy" class="card-cover" @error="onImageError"/>
+              <img :src="drama.cover" :alt="drama.series_title" loading="lazy" decoding="async" class="card-cover" @error="onImageError"/>
               <div class="cover-overlay">
                 <span class="play-badge">▶ 立即播放</span>
               </div>
+              <button
+                v-if="currentTab === 'history'"
+                class="card-remove-btn"
+                title="从本地历史移除"
+                aria-label="从本地历史移除"
+                @click.stop="removeHistoryCard(drama, $event)"
+              >✕</button>
+              <button
+                v-else-if="currentTab === 'favorites'"
+                class="card-remove-btn"
+                title="取消收藏"
+                aria-label="取消收藏"
+                @click.stop="unfavoriteCard(drama, $event)"
+              >✕</button>
               <div v-if="drama.corner_badge || drama.genre_badge" class="cover-top-left-badges">
                 <span
                   v-if="drama.corner_badge"
@@ -438,7 +460,7 @@
       <!-- 沉浸式剧场/播放器视图 -->
       <div v-if="viewMode === 'theater'" class="theater-view">
         <!-- 播放器主体 (竖屏 9:16) -->
-        <div class="player-container" :class="{ 'is-fullscreen': isFullscreen, 'controls-hidden': isControlsHidden }" tabindex="-1" @pointermove="resetControlsTimer" @mousemove="resetControlsTimer" @click="resetControlsTimer">
+        <div class="player-container" :class="{ 'is-fullscreen': isFullscreen, 'controls-hidden': isControlsHidden }" tabindex="-1" @pointermove="resetControlsTimer" @click="resetControlsTimer">
           <div class="player-header">
             <button class="back-btn" @click="closeTheater"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12.5 4.5 7 10l5.5 5.5"/><path d="M7.5 10H17"/></svg><span>退出播放</span></button>
             <div class="now-playing-info">
@@ -501,8 +523,20 @@
             </div>
 
             <!-- 播放/暂停中心大图标反馈 -->
-            <div v-if="!isPlaying && !isBuffering" class="play-overlay-btn" @click="togglePlay">
+            <div v-if="!isPlaying && !isBuffering && !showNextSeasonPrompt" class="play-overlay-btn" @click="togglePlay">
               <span class="play-icon">▶</span>
+            </div>
+
+            <!-- 多季短剧完结续播下一季浮层 -->
+            <div v-if="showNextSeasonPrompt && nextSeasonCandidate" class="next-season-overlay">
+              <div class="next-season-card">
+                <span class="next-season-label">本季已完结</span>
+                <h4 class="next-season-title">{{ nextSeasonCandidate.series_title }}</h4>
+                <div class="next-season-actions">
+                  <button class="retry-btn" @click="playNextSeason">▶ 续播下一季</button>
+                  <button class="retry-btn is-secondary" @click="showNextSeasonPrompt = false">留在本季</button>
+                </div>
+              </div>
             </div>
 
             <!-- 错误提示遮罩 -->
@@ -741,6 +775,7 @@
       tabindex="-1"
       @pointermove="resetControlsTimer"
       @pointerenter="resetControlsTimer"
+      @wheel.prevent="handleMiniWheel"
     >
       <div class="mini-titlebar">
         <div class="mini-title-group">
@@ -784,7 +819,7 @@
           @click="handleMiniVideoClick"
         ></video>
 
-        <div v-if="danmakuEnabled" ref="danmakuLayer" class="danmaku-layer mini-danmaku-layer" :style="{ opacity: danmakuOpacity, height: (danmakuRows * 32) + 'px' }" aria-hidden="true"></div>
+        <div v-if="danmakuEnabled" ref="danmakuLayer" class="danmaku-layer mini-danmaku-layer" :style="{ opacity: danmakuOpacity, height: Math.min(danmakuRows * 24, 120) + 'px' }" aria-hidden="true"></div>
 
         <div v-if="isBuffering" class="player-buffering mini-buffering">
           <div class="spinner"></div>

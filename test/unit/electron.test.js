@@ -69,7 +69,7 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`desktop lifecycle and
   assert.ok(require('../../package.json').build.files.includes('build/icon.png'));
   if (platform === 'win32') {
     assert.equal(windows[0].options.titleBarStyle, 'hidden');
-    assert.equal(windows[0].options.titleBarOverlay.height, 40);
+    assert.equal(windows[0].options.titleBarOverlay.height, 60);
     assert.ok(require('../../package.json').build.files.includes('build/icon.ico'));
   }
   windows[0].closed = true;
@@ -178,6 +178,11 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`desktop lifecycle and
   assert.equal(returned.ok, true);
   assert.equal(windows[1].isVisible(), true);
   assert.equal(windows[3].isDestroyed(), true);
+  // mini:return 已携带最新进度发 main:open-drama，不应再补发可能过期的 main:mini-closed
+  const closedFor789 = windows[1].webContents.sent.filter(msg => msg.channel === 'main:mini-closed' && msg.args[0]?.seriesId === '789');
+  assert.equal(closedFor789.length, 0);
+  const openFor789 = windows[1].webContents.sent.filter(msg => msg.channel === 'main:open-drama' && msg.args[0]?.seriesId === '789');
+  assert.equal(openFor789.length, 1);
 });
 
 test('packaging artifact names use english hongguo-open-player without breaking chinese productName', () => {
