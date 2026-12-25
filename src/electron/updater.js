@@ -28,6 +28,7 @@ const {
 const MANIFEST_TIMEOUT_MS = 12000;
 const DOWNLOAD_STALL_TIMEOUT_MS = 25000;
 const PROGRESS_EMIT_INTERVAL_MS = 150;
+const MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024;
 
 function readLocalJson(filePath) {
   try {
@@ -365,6 +366,13 @@ class AppUpdater {
       }
 
       const headerTotal = Number(response.headers?.get?.('content-length') || 0);
+      const expectedBytes = manifest.isGzipped ? manifest.gzSize : manifest.asarSize;
+      const maxAllowedBytes = expectedBytes > 0
+        ? Math.min(MAX_DOWNLOAD_BYTES, Math.max(expectedBytes + 1024 * 1024, Math.ceil(expectedBytes * 1.1)))
+        : MAX_DOWNLOAD_BYTES;
+      if (headerTotal > maxAllowedBytes) {
+        throw new Error(`更新包体积异常（${headerTotal} 字节超出上限）`);
+      }
       const totalBytes = headerTotal > 0 ? headerTotal : (manifest.gzSize || manifest.asarSize || 0);
       const hash = crypto.createHash('sha256');
       writer = rawFs.createWriteStream(downloadPath, { mode: 0o600 });
@@ -392,11 +400,17 @@ class AppUpdater {
         : response.body;
 
       await new Promise((resolve, reject) => {
+        let settled = false;
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          controller.signal.removeEventListener('abort', onAbort);
+          bodyStream.destroy(err);
+          writer.destroy(err);
+          reject(err);
+        };
         const onAbort = () => {
-          const reason = controller.signal.reason || new Error('下载已取消');
-          bodyStream.destroy(reason);
-          writer.destroy(reason);
-          reject(reason);
+          fail(controller.signal.reason || new Error('下载已取消'));
         };
         if (controller.signal.aborted) {
           onAbort();
@@ -405,9 +419,14 @@ class AppUpdater {
         controller.signal.addEventListener('abort', onAbort, { once: true });
 
         bodyStream.on('data', chunk => {
+          if (settled) return;
           armStallTimer();
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           downloadedBytes += buf.length;
+          if (downloadedBytes > maxAllowedBytes) {
+            fail(new Error('更新包响应体积超出上限'));
+            return;
+          }
           hash.update(buf);
           if (!writer.write(buf)) {
             bodyStream.pause();
@@ -415,20 +434,14 @@ class AppUpdater {
           }
           emitProgress(false);
         });
-        bodyStream.on('error', err => {
-          controller.signal.removeEventListener('abort', onAbort);
-          writer.destroy();
-          reject(err);
-        });
-        writer.on('error', err => {
-          controller.signal.removeEventListener('abort', onAbort);
-          bodyStream.destroy();
-          reject(err);
-        });
+        bodyStream.on('error', err => fail(err));
+        writer.on('error', err => fail(err));
         bodyStream.on('end', () => {
-          writer.end();
+          if (!settled) writer.end();
         });
         writer.on('finish', () => {
+          if (settled) return;
+          settled = true;
           controller.signal.removeEventListener('abort', onAbort);
           emitProgress(true);
           resolve();
@@ -520,7 +533,7 @@ class AppUpdater {
 
       const candidates = buildCandidateUrls(manifest.assetUrl, this.mirrors, this.preferredMirror);
       const errors = [];
-      let downloaded = null;
+      let verified = false;
       let winningLabel = '';
 
       try {
@@ -528,15 +541,32 @@ class AppUpdater {
           if (this.cancelRequested) break;
           try {
             if (rawFs.existsSync(downloadPath)) rawFs.rmSync(downloadPath, { force: true });
+            if (rawFs.existsSync(tempAsarPath)) rawFs.rmSync(tempAsarPath, { force: true });
             this.logger.info('Updater', `尝试下载更新包 v${manifest.version}: ${candidate.label}`);
-            downloaded = await this.downloadFromCandidate(candidate, manifest, downloadPath);
+            const downloaded = await this.downloadFromCandidate(candidate, manifest, downloadPath);
+            if (this.cancelRequested) break;
+
+            this.setState({
+              status: 'verifying',
+              sourceLabel: candidate.label,
+              progress: {
+                downloadedBytes: downloaded.downloadedBytes,
+                totalBytes: downloaded.downloadedBytes,
+                percent: 100,
+                speedBps: 0,
+              },
+            });
+
+            // 在镜像循环内执行校验与解压，若某个镜像返回了拦截 HTML 或损坏文件可自动切换下一个源
+            await this.verifyAndUnpack(downloadPath, tempAsarPath, manifest, downloaded.sha256);
+            verified = true;
             winningLabel = candidate.label;
-            if (candidate.mirror) this.preferredMirror = candidate.mirror;
+            this.preferredMirror = candidate.mirror || '';
             break;
           } catch (error) {
             if (this.cancelRequested) break;
             errors.push(`${candidate.label}: ${error?.message || '下载中断'}`);
-            this.logger.warn('Updater', `下载源失败 (${candidate.label}): ${error?.message || error}`);
+            this.logger.warn('Updater', `下载或校验源失败 (${candidate.label}): ${error?.message || error}`);
           }
         }
 
@@ -549,22 +579,9 @@ class AppUpdater {
           });
         }
 
-        if (!downloaded) {
-          throw new Error(`更新包下载失败：${errors[0] || '请检查网络后重试'}`);
+        if (!verified) {
+          throw new Error(`更新包下载或校验失败：${errors[0] || '请检查网络后重试'}`);
         }
-
-        this.setState({
-          status: 'verifying',
-          sourceLabel: winningLabel,
-          progress: {
-            downloadedBytes: downloaded.downloadedBytes,
-            totalBytes: downloaded.downloadedBytes,
-            percent: 100,
-            speedBps: 0,
-          },
-        });
-
-        await this.verifyAndUnpack(downloadPath, tempAsarPath, manifest, downloaded.sha256);
 
         stageHotUpdate({
           updatesDir: this.bootInfo.updatesDir,

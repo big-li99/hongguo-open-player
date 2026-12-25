@@ -8,6 +8,7 @@ const {
   SHELL_API_VERSION,
   normalizeVersion,
   resolveBootTarget,
+  hasValidInstalledVersion,
   markBootStarted,
   recordImmediateBootFailure,
   getVersionAsarPath,
@@ -67,6 +68,12 @@ function boot() {
     return;
   }
 
+  // 先抢占单实例锁，避免多开第二实例在退出前写入 bootingVersion 导致下次重启误判崩溃并回滚
+  if (typeof app?.requestSingleInstanceLock === 'function' && !app.requestSingleInstanceLock()) {
+    app.quit();
+    return;
+  }
+
   let target = resolveBootTarget({ updatesDir, bundledVersion, shellMeta });
   if (target.mode === 'hot' && target.asarPath) {
     try {
@@ -85,7 +92,7 @@ function boot() {
     } catch (error) {
       console.error(`[Bootstrap] 热更版本 v${target.version} 加载失败，准备自动回滚:`, error);
       const fallbackVersion = recordImmediateBootFailure(updatesDir, target.version);
-      if (fallbackVersion) {
+      if (fallbackVersion && hasValidInstalledVersion(updatesDir, fallbackVersion, shellMeta)) {
         const fallbackAsar = getVersionAsarPath(updatesDir, fallbackVersion);
         if (rawFs.existsSync(fallbackAsar)) {
           try {

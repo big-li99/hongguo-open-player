@@ -22,6 +22,7 @@ const {
   markBootStarted,
   recordImmediateBootFailure,
   markBootHealthy,
+  clearBootingState,
   stageHotUpdate,
   resetToBundled,
   getVersionAsarPath,
@@ -116,10 +117,15 @@ test('update-utils: SemVer, candidate URLs, compatibility, and manifest validati
   assert.equal(isNewerVersion('1.14.2', '1.14.2'), false);
   assert.equal(isNewerVersion('1.13.9', '1.14.2'), false);
 
+  const defaultCandidates = buildCandidateUrls(UPDATE_MANIFEST_URL, GITHUB_MIRROR_PREFIXES);
+  assert.equal(defaultCandidates[0].url, UPDATE_MANIFEST_URL);
+  assert.equal(defaultCandidates[0].label, 'GitHub 直连');
+  assert.equal(defaultCandidates.length, 1 + GITHUB_MIRROR_PREFIXES.length);
+
   const candidates = buildCandidateUrls(UPDATE_MANIFEST_URL, GITHUB_MIRROR_PREFIXES, GITHUB_MIRROR_PREFIXES[1]);
-  assert.equal(candidates[0].url, UPDATE_MANIFEST_URL);
-  assert.equal(candidates[0].label, 'GitHub 直连');
-  assert.equal(candidates[1].mirror, GITHUB_MIRROR_PREFIXES[1]);
+  assert.equal(candidates[0].mirror, GITHUB_MIRROR_PREFIXES[1]);
+  assert.equal(candidates[1].url, UPDATE_MANIFEST_URL);
+  assert.equal(candidates[1].label, 'GitHub 直连');
   assert.equal(candidates.length, 1 + GITHUB_MIRROR_PREFIXES.length);
 
   const localCandidates = buildCandidateUrls('http://127.0.0.1:9999/manifest.json');
@@ -705,6 +711,133 @@ test('AppUpdater and update-utils use original-fs under Electron so .asar paths 
     // Resetting to bundled cleans up staged .asar without hitting patched fs.
     electronUpdateUtils.resetToBundled(updatesDir);
     assert.equal(fs.existsSync(stagedAsar), false);
+  } finally {
+    fs.rmSync(updatesDir, { recursive: true, force: true });
+  }
+});
+
+test('AppUpdater: falls back to next mirror when a mirror returns corrupt 200 payload or oversized body', async () => {
+  const updatesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-upd-corrupt-'));
+  const fakeAsar = makeFakeAsarBuffer('valid-asar-after-corrupt-mirror-' + 'y'.repeat(2048));
+  const gzBuf = zlib.gzipSync(fakeAsar);
+  const manifest = {
+    version: '1.16.1',
+    tag: 'v1.16.1',
+    shellApiVersion: 1,
+    electronMajor: 45,
+    bytevc2Hash: 'hashA',
+    assetName: 'hongguo-open-player-1.16.1-app.asar.gz',
+    assetUrl: 'https://github.com/big-li99/hongguo-open-player/releases/download/v1.16.1/hongguo-open-player-1.16.1-app.asar.gz',
+    gzSize: gzBuf.length,
+    gzSha256: sha256(gzBuf),
+    asarSize: fakeAsar.length,
+    asarSha256: sha256(fakeAsar),
+    notes: '- fix: mirror fallback',
+  };
+  const triedUrls = [];
+  const updater = new AppUpdater({
+    bootInfo: {
+      mode: 'bundled',
+      isPackaged: true,
+      activeVersion: '1.16.0',
+      bundledVersion: '1.16.0',
+      shellMeta: { shellApiVersion: 1, electronMajor: 45, electronVersion: '45.1.0', bytevc2Hash: 'hashA' },
+      updatesDir,
+      rolledBackFrom: null,
+    },
+    mirrors: ['https://mirror-a.example/', 'https://mirror-b.example/'],
+    fetchImpl: async (url) => {
+      triedUrls.push(url);
+      if (url.endsWith('update-manifest.json')) {
+        return { ok: true, status: 200, json: async () => manifest };
+      }
+      if (url.startsWith('https://github.com/')) {
+        // Direct GitHub returns HTTP 200 HTML interstitial instead of gzipped asar
+        return makeStreamResponse(Buffer.from('<html>blocked</html>'), { chunkSize: 64 });
+      }
+      if (url.startsWith('https://mirror-a.example/')) {
+        // First mirror claims an oversized content-length
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === 'content-length' ? String(200 * 1024 * 1024) : null) },
+          body: Readable.from([Buffer.from('huge')]),
+        };
+      }
+      return makeStreamResponse(gzBuf, { chunkSize: 512 });
+    },
+  });
+
+  try {
+    await updater.checkForUpdates({ manual: true });
+    const state = await updater.downloadUpdate();
+    assert.equal(state.status, 'downloaded', `expected mirror-b fallback to succeed, got: ${state.error}`);
+    assert.equal(state.downloadedVersion, '1.16.1');
+    assert.ok(triedUrls.some(u => u.startsWith('https://mirror-a.example/')));
+    assert.ok(triedUrls.some(u => u.startsWith('https://mirror-b.example/')));
+  } finally {
+    fs.rmSync(updatesDir, { recursive: true, force: true });
+  }
+});
+
+test('update-utils & bootstrap: second instance lock loss does not trigger false hot-update rollback', () => {
+  const updatesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-upd-second-inst-'));
+  const shellMeta = { shellApiVersion: 1, electronMajor: 45, electronVersion: '45.1.0', bytevc2Hash: 'hashA' };
+  try {
+    const tmp = path.join(updatesDir, 'v16.asar');
+    fs.writeFileSync(tmp, makeFakeAsarBuffer('v16'));
+    stageHotUpdate({
+      updatesDir,
+      version: '1.16.0',
+      tempAsarPath: tmp,
+      manifest: { shellApiVersion: 1, electronMajor: 45, bytevc2Hash: 'hashA', asarSha256: 'e'.repeat(64) },
+    });
+
+    // First boot succeeds and marks healthy
+    markBootStarted(updatesDir, '1.16.0');
+    markBootHealthy(updatesDir, '1.16.0');
+    assert.equal(readUpdateState(updatesDir).bootingVersion, null);
+
+    // Simulate legacy shell bootstrap.js marking boot started on a second instance, then hot main.js clearing it before quit
+    markBootStarted(updatesDir, '1.16.0');
+    assert.equal(clearBootingState(updatesDir, '1.16.0'), true);
+    assert.equal(readUpdateState(updatesDir).bootingVersion, null);
+
+    // Next real restart must still boot v1.16.0 without rolling back
+    const target = resolveBootTarget({ updatesDir, bundledVersion: '1.15.0', shellMeta });
+    assert.equal(target.mode, 'hot');
+    assert.equal(target.version, '1.16.0');
+    assert.equal(target.rolledBackFrom, null);
+
+    // New bootstrap.js checks requestSingleInstanceLock BEFORE calling markBootStarted
+    let quitCalled = false;
+    const bootstrapPath = require.resolve('../../src/electron/bootstrap.js');
+    vm.runInNewContext(fs.readFileSync(bootstrapPath, 'utf8'), {
+      module: { exports: {} },
+      exports: {},
+      __filename: bootstrapPath,
+      __dirname: path.dirname(bootstrapPath),
+      console,
+      globalThis: {},
+      process: { ...process, env: { ...process.env, HONGGUO_FORCE_BOOTSTRAP: '1' }, versions: { ...process.versions, electron: '45.1.0' } },
+      require(name) {
+        if (name === 'electron') {
+          return {
+            app: {
+              isPackaged: true,
+              getVersion: () => '1.15.0',
+              getPath: () => path.dirname(updatesDir),
+              requestSingleInstanceLock: () => false,
+              quit: () => { quitCalled = true; },
+            },
+          };
+        }
+        if (name === './update-utils') return require('../../src/electron/update-utils');
+        return require(name);
+      },
+    });
+    assert.equal(quitCalled, true);
+    assert.equal(readUpdateState(updatesDir).bootingVersion, null);
   } finally {
     fs.rmSync(updatesDir, { recursive: true, force: true });
   }

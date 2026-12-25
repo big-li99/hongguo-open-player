@@ -103,7 +103,7 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`desktop lifecycle and
   assert.equal(updateStateRes.ok, true);
   aboutHelp.click();
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(openedUrl, 'https://github.com/zfdang/hongguo-open-player');
+  assert.equal(openedUrl, 'https://github.com/big-li99/hongguo-open-player');
 
   // 摸鱼小窗：主窗口可通过 IPC 打开置顶迷你播放器，并隐藏主窗口、复用同一个小窗。
   const miniOpen = ipcHandlers.get('mini:open');

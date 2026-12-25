@@ -222,7 +222,7 @@ async function buildWindow() {
   scheduleAutoUpdateCheck();
 }
 
-const GITHUB_REPO_URL = 'https://github.com/zfdang/hongguo-open-player';
+const GITHUB_REPO_URL = 'https://github.com/big-li99/hongguo-open-player';
 
 // ==================== 摸鱼小窗 (置顶迷你播放器) ====================
 
@@ -807,6 +807,14 @@ function setupMenu() {
 // 单实例锁定 (Single Instance Lock)
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
+  // 兼容旧壳层 bootstrap.js：第二实例退出前清除其刚写入的 bootingVersion，避免下次启动误判崩溃并回滚
+  try {
+    const bootInfo = globalThis.__HONGGUO_BOOT_INFO__;
+    if (bootInfo?.mode === 'hot' && bootInfo.updatesDir && bootInfo.activeVersion) {
+      const { clearBootingState } = require('./update-utils');
+      clearBootingState(bootInfo.updatesDir, bootInfo.activeVersion);
+    }
+  } catch (_) {}
   app.quit();
 } else {
   app.on('second-instance', () => {
@@ -821,7 +829,7 @@ if (!gotTheLock) {
       app.setAboutPanelOptions({
         applicationName: '红果开源播放器',
         applicationVersion: getRunningAppVersion(),
-        copyright: 'Copyright © 2026 zfdang. Licensed under GPL-3.0.',
+        copyright: 'Copyright © 2026 big-li99 (based on zfdang/hongguo-open-player). Licensed under GPL-3.0.',
         website: GITHUB_REPO_URL,
         credits: GITHUB_REPO_URL
       });

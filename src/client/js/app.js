@@ -895,7 +895,7 @@ const app = createApp({
 
     function openGithubRepo() {
       showAppMenu.value = false;
-      window.open('https://github.com/zfdang/hongguo-open-player', '_blank');
+      window.open('https://github.com/big-li99/hongguo-open-player', '_blank');
     }
 
     function formatBytes(bytes) {

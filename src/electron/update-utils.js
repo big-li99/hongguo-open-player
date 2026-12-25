@@ -91,23 +91,38 @@ function buildCandidateUrls(rawUrl, mirrors = GITHUB_MIRROR_PREFIXES, preferredM
   if (!isGithubHttps) {
     return [{ url: target, mirror: '', label: '自定义更新源' }];
   }
-  const candidates = [{ url: target, mirror: '', label: 'GitHub 直连' }];
-  const orderedMirrors = [];
-  if (preferredMirror && mirrors.includes(preferredMirror)) {
-    orderedMirrors.push(preferredMirror);
-  }
-  for (const mirror of mirrors) {
-    if (!orderedMirrors.includes(mirror)) orderedMirrors.push(mirror);
-  }
-  for (const prefix of orderedMirrors) {
+  const directCandidate = { url: target, mirror: '', label: 'GitHub 直连' };
+  const formatMirror = (prefix) => {
     const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`;
     let host = normalized;
     try { host = new URL(normalized).hostname; } catch (_) {}
-    candidates.push({
+    return {
       url: `${normalized}${target}`,
       mirror: normalized,
       label: `镜像加速 (${host})`,
-    });
+    };
+  };
+  const normalizedPreferred = preferredMirror
+    ? (preferredMirror.endsWith('/') ? preferredMirror : `${preferredMirror}/`)
+    : '';
+  const normalizedMirrors = mirrors.map(m => (m.endsWith('/') ? m : `${m}/`));
+  const hasPreferred = Boolean(normalizedPreferred && normalizedMirrors.includes(normalizedPreferred));
+
+  const candidates = [];
+  if (hasPreferred) {
+    // 此前探测已确认该镜像可用（通常意味着直连受阻），优先复用该镜像避免再次等待直连超时
+    candidates.push(formatMirror(normalizedPreferred));
+    candidates.push(directCandidate);
+  } else {
+    candidates.push(directCandidate);
+  }
+  const seen = new Set(candidates.map(c => c.url));
+  for (const prefix of normalizedMirrors) {
+    const item = formatMirror(prefix);
+    if (!seen.has(item.url)) {
+      seen.add(item.url);
+      candidates.push(item);
+    }
   }
   return candidates;
 }
@@ -424,6 +439,17 @@ function markBootHealthy(updatesDir, version) {
   cleanupTempDir(updatesDir);
 }
 
+function clearBootingState(updatesDir, version) {
+  const safe = normalizeVersion(version);
+  const state = readUpdateState(updatesDir);
+  if (!state.bootingVersion) return false;
+  if (safe && state.bootingVersion !== safe) return false;
+  if (state.awaitingFirstBoot && state.awaitingFirstBoot === state.bootingVersion) return false;
+  state.bootingVersion = null;
+  writeUpdateState(updatesDir, state);
+  return true;
+}
+
 function clearRolledBackNotice(updatesDir) {
   const state = readUpdateState(updatesDir);
   if (!state.lastRolledBackFrom) return;
@@ -527,12 +553,14 @@ module.exports = {
   readUpdateState,
   writeUpdateState,
   readVersionMeta,
+  hasValidInstalledVersion,
   pruneOldVersions,
   cleanupTempDir,
   resolveBootTarget,
   markBootStarted,
   recordImmediateBootFailure,
   markBootHealthy,
+  clearBootingState,
   clearRolledBackNotice,
   stageHotUpdate,
   resetToBundled,
