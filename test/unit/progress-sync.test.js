@@ -257,3 +257,70 @@ test('syncForSeriesOpen uses cache TTL and safely swallows errors; flushPending 
   await sync.flushPending({ timeoutMs: 50 });
   assert.ok(Date.now() - t0 < 180);
 });
+
+test('onLocalProgressSaved serializes per-series uploads and tombstones prevent cloud resurrection', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-serial-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(dir);
+  const sid = makeSeriesId(77);
+  const vid = makeVid(77);
+
+  let clock = 1_700_000_000_000;
+  const uploadedPositions = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let lastEnrichArg = null;
+  const fakeAccount = {
+    loggedIn: () => true,
+    async history(opts = {}) {
+      lastEnrichArg = opts.enrich;
+      return {
+        success: true,
+        items: [
+          {
+            series_id: sid,
+            title: '已删除短剧',
+            episode_index: 2,
+            vid,
+            position_ms: 15000,
+            duration_ms: 60000,
+            watched_at: clock - 5000,
+          },
+        ],
+      };
+    },
+    async reportProgress(item) {
+      inFlight++;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      uploadedPositions.push(item.positionSec);
+      inFlight--;
+      return { success: true };
+    },
+    async reportProgressBatch() {
+      return { success: true, uploaded: [], failed: [] };
+    },
+  };
+  const sync = createProgressSyncService({
+    accountService: fakeAccount,
+    storeService: store,
+    now: () => clock,
+  });
+
+  // Rapid immediate saves on the same series must serialize & coalesce to latest state
+  const p1 = await store.updateProgress({ series_id: sid, vid, episode_index: 1, position_sec: 10, updated_at: clock });
+  const p2 = await store.updateProgress({ series_id: sid, vid, episode_index: 1, position_sec: 25, updated_at: clock + 100 });
+  const p3 = await store.updateProgress({ series_id: sid, vid, episode_index: 1, position_sec: 48, updated_at: clock + 200 });
+  const t1 = sync.onLocalProgressSaved(p1, { immediate: true });
+  const t2 = sync.onLocalProgressSaved(p2, { immediate: true });
+  const t3 = sync.onLocalProgressSaved(p3, { immediate: true });
+  await Promise.all([t1, t2, t3]);
+  assert.equal(maxConcurrent, 1, 'same-series uploads must not overlap out of order');
+  assert.deepEqual(uploadedPositions, [10, 48], 'intermediate stale save should coalesce into latest');
+
+  // Local delete with tombstone prevents older cloud record from resurrecting on series open
+  await store.removeHistoryItem(sid, clock);
+  await sync.syncForSeriesOpen(sid, { cacheTtlMs: 0 });
+  assert.equal(lastEnrichArg, false, 'syncForSeriesOpen should skip redundant multi-detail enrich');
+  assert.equal(store.getSeriesProgress(sid), null, 'deleted series must not be resurrected by older cloud state');
+});

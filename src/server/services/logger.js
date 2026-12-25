@@ -2,6 +2,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+const RECENT_LOGS_TAIL_BYTES = 256 * 1024;
+
 class Logger {
   constructor({ logDir, maxSizeBytes = 5 * 1024 * 1024, maxBackups = 3 } = {}) {
     this.maxSizeBytes = maxSizeBytes;
@@ -9,6 +11,7 @@ class Logger {
     this.logDir = logDir || process.env.HONGGUO_LOG_DIR || this._resolveDefaultLogDir();
     this.logFile = path.join(this.logDir, 'app.log');
     this._initialized = false;
+    this._writtenBytes = -1;
   }
 
   _resolveDefaultLogDir() {
@@ -24,11 +27,33 @@ class Logger {
     } catch (_) {}
   }
 
-  _rotateIfNeeded() {
+  _syncWrittenBytes() {
     try {
-      if (!fs.existsSync(this.logFile)) return;
+      this._writtenBytes = fs.statSync(this.logFile).size;
+    } catch (_) {
+      this._writtenBytes = 0;
+    }
+  }
+
+  _rotateIfNeeded(nextBytes) {
+    try {
+      if (this._writtenBytes < 0) {
+        this._syncWrittenBytes();
+      }
+      if (this._writtenBytes < this.maxSizeBytes) {
+        this._writtenBytes += nextBytes;
+        return;
+      }
+      // 再次核对真实文件大小（防止外部清空/删除后误轮转）
+      if (!fs.existsSync(this.logFile)) {
+        this._writtenBytes = nextBytes;
+        return;
+      }
       const stat = fs.statSync(this.logFile);
-      if (stat.size < this.maxSizeBytes) return;
+      if (stat.size < this.maxSizeBytes) {
+        this._writtenBytes = stat.size + nextBytes;
+        return;
+      }
 
       // 滚动日志：app.2.log -> app.3.log, app.1.log -> app.2.log, app.log -> app.1.log
       for (let i = this.maxBackups - 1; i >= 1; i--) {
@@ -40,7 +65,10 @@ class Logger {
       }
       const firstBackup = path.join(this.logDir, 'app.1.log');
       fs.renameSync(this.logFile, firstBackup);
-    } catch (_) {}
+      this._writtenBytes = nextBytes;
+    } catch (_) {
+      this._writtenBytes = -1;
+    }
   }
 
   _format(level, tag, message, extra) {
@@ -71,10 +99,10 @@ class Logger {
       process.stdout.write(line);
     }
 
-    // 2. 本地日志文件持久化（排错与收集）
+    // 2. 本地日志文件持久化（以内存字节计数替代每行 existsSync+statSync，大幅降低热路径系统调用）
     try {
       this._ensureDir();
-      this._rotateIfNeeded();
+      this._rotateIfNeeded(Buffer.byteLength(line, 'utf8'));
       fs.appendFileSync(this.logFile, line, 'utf8');
     } catch (_) {}
   }
@@ -106,16 +134,32 @@ class Logger {
   }
 
   /**
-   * 读取最近 N 行日志供故障排查或前端诊断展示
+   * 读取最近 N 行日志供故障排查或前端诊断展示（仅读取尾部窗口，避免加载整份 5MB 文件）
    */
   getRecentLogs(limit = 100) {
+    const safeLimit = Math.max(1, Math.min(2000, Number(limit) || 100));
+    let fd;
     try {
-      if (!fs.existsSync(this.logFile)) return [];
-      const content = fs.readFileSync(this.logFile, 'utf8');
+      const stat = fs.statSync(this.logFile);
+      if (!stat.size) return [];
+      const readSize = Math.min(stat.size, RECENT_LOGS_TAIL_BYTES);
+      const startOffset = stat.size - readSize;
+      const buf = Buffer.allocUnsafe(readSize);
+      fd = fs.openSync(this.logFile, 'r');
+      const bytesRead = fs.readSync(fd, buf, 0, readSize, startOffset);
+      let content = buf.subarray(0, bytesRead).toString('utf8');
+      if (startOffset > 0) {
+        const firstNewline = content.indexOf('\n');
+        if (firstNewline >= 0) content = content.slice(firstNewline + 1);
+      }
       const lines = content.split('\n').filter(Boolean);
-      return lines.slice(-limit);
+      return lines.slice(-safeLimit);
     } catch (_) {
       return [];
+    } finally {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd); } catch (_) {}
+      }
     }
   }
 }

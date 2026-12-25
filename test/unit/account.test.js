@@ -307,3 +307,37 @@ test('account history merges read_progress and read_history, enriches titles, an
 
   assert.equal(buildProgressBookEntry({ series_id: '123', vid: '456' }), null);
 });
+
+test('CookieJar parses Expires, filters non-passport web cookies from apiCookieString, and store recovers from .bak', t => {
+  let nowMs = Date.UTC(2026, 5, 1, 0, 0, 0);
+  const jar = new CookieJar(() => nowMs);
+  jar.absorb([
+    'sessionid=sess_abc; Domain=.hongguoduanju.com; Expires=Tue, 02 Jun 2026 00:00:00 GMT',
+    'web_ui_theme=dark; Domain=.hongguoduanju.com; Path=/',
+    'expired_cookie=old; Expires=Mon, 01 Jan 2024 00:00:00 GMT',
+    'api_only=ok; Domain=.fqnovel.com; Path=/',
+  ]);
+  assert.equal(jar.get('expired_cookie'), '');
+  assert.equal(jar.get('sessionid'), 'sess_abc');
+  const apiCookie = jar.apiCookieString('install_id=999; sessionid=stale');
+  assert.ok(apiCookie.includes('install_id=999'));
+  assert.ok(apiCookie.includes('sessionid=sess_abc'));
+  assert.ok(!apiCookie.includes('sessionid=stale'), 'duplicate cookie names should deduplicate');
+  assert.ok(apiCookie.includes('api_only=ok'));
+  assert.ok(!apiCookie.includes('web_ui_theme=dark'), 'unrelated web cookie must not leak to API host');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-acc-bak-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const service = createAccountService({ dataDir: dir, identityProvider: async () => makeIdentity() });
+  service._jar.restore({ sessionid: 'from_bak' });
+  const file = path.join(dir, 'account_session.json');
+  fs.writeFileSync(file, '{corrupted-json');
+  fs.writeFileSync(`${file}.bak`, JSON.stringify({
+    version: 1,
+    encrypted: false,
+    data: JSON.stringify({ cookies: { sessionid: 'recovered_session' }, user: { name: '备份用户' } }),
+  }));
+  const service2 = createAccountService({ dataDir: dir, identityProvider: async () => makeIdentity() });
+  assert.equal(service2.status().logged_in, true);
+  assert.equal(service2.status().user.name, '备份用户');
+});

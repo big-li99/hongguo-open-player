@@ -63,15 +63,21 @@ function loadPersistedDevice(filePath) {
 }
 
 function savePersistedDevice(filePath, device, strict = false) {
+    let tmpPath = '';
     try {
         const dir = path.dirname(filePath);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-        const tmpPath = `${filePath}.tmp.${Date.now()}`;
+        tmpPath = `${filePath}.tmp.${crypto.randomUUID()}`;
         fs.writeFileSync(tmpPath, JSON.stringify(device, null, 2), { encoding: 'utf8', mode: 0o600 });
         fs.renameSync(tmpPath, filePath);
+        tmpPath = '';
     } catch (e) {
         logger.warn('PlaybackDevice', `持久化设备文件失败: ${e.message}`);
         if (strict) throw e;
+    } finally {
+        if (tmpPath) {
+            try { fs.unlinkSync(tmpPath); } catch (_) {}
+        }
     }
 }
 
@@ -159,10 +165,17 @@ function createPlaybackDeviceRegistrar(options = {}) {
     let currentDevice;
     let rotation;
     let jar;
+    let cachedCookieState = '';
     let lastSavedAt = 0;
     const sameDevice = device => Boolean(device && currentDevice
         && device.device_id === currentDevice.device_id && device.iid === currentDevice.iid && device.cdid === currentDevice.cdid);
-    const sessionJar = () => jar ||= createJar(currentDevice);
+    const sessionJar = () => {
+        if (!jar) {
+            jar = createJar(currentDevice);
+            cachedCookieState = cookieState(jar);
+        }
+        return jar;
+    };
     const saveSession = (force = false) => {
         if (persist && (force || Date.now() - lastSavedAt >= 30000)) {
             savePersistedDevice(deviceFilePath, currentDevice);
@@ -272,10 +285,13 @@ function createPlaybackDeviceRegistrar(options = {}) {
         if (!sameDevice(device)) return null;
         const now = Date.now();
         const idle = currentDevice.session?.last_used_at ? Math.max(0, now - currentDevice.session.last_used_at) : null;
-        const before = cookieState(sessionJar());
-        const cookie = sessionJar().getCookieStringSync(url);
-        const pruned = before !== cookieState(sessionJar());
-        currentDevice = Object.freeze({ ...currentDevice, cookie_jar: sessionJar().serializeSync(),
+        const activeJar = sessionJar();
+        const cookie = activeJar.getCookieStringSync(url);
+        const after = cookieState(activeJar);
+        const pruned = after !== cachedCookieState;
+        cachedCookieState = after;
+        currentDevice = Object.freeze({ ...currentDevice,
+            ...(pruned ? { cookie_jar: activeJar.serializeSync() } : {}),
             session: { ...currentDevice.session, ...(pruned ? { cookie_pruned_at: now } : {}),
                 last_used_at: now, request_count: (Number(currentDevice.session?.request_count) || 0) + 1 } });
         saveSession(pruned);
@@ -291,12 +307,14 @@ function createPlaybackDeviceRegistrar(options = {}) {
     registrar.recordResponse = function recordResponse(device, url, headers, outcome) {
         if (!sameDevice(device)) return { stale_device: true };
         const now = Date.now();
-        const before = cookieState(sessionJar());
-        const update = applyCookies(sessionJar(), url, headers);
+        const activeJar = sessionJar();
+        const update = applyCookies(activeJar, url, headers);
         // Reading also prunes expired cookies before persistence.
-        sessionJar().getCookieStringSync(url);
-        const serialized = sessionJar().serializeSync();
-        const changed = before !== cookieState(sessionJar());
+        const playbackCookie = activeJar.getCookieStringSync(PLAYBACK_URL);
+        if (url !== PLAYBACK_URL) activeJar.getCookieStringSync(url);
+        const after = cookieState(activeJar);
+        const changed = after !== cachedCookieState;
+        cachedCookieState = after;
         const ok = outcome === 'ok';
         const cancelled = outcome === 'ERR_CANCELED';
         const session = { ...currentDevice.session, last_response_at: now,
@@ -304,9 +322,10 @@ function createPlaybackDeviceRegistrar(options = {}) {
                 : cancelled ? {} : { last_failure_at: now, last_error: outcome,
                     consecutive_failures: (Number(currentDevice.session?.consecutive_failures) || 0) + 1 }),
             ...(changed ? { cookie_updated_at: now } : {}) };
-        currentDevice = Object.freeze({ ...currentDevice, session, cookie_jar: serialized,
-            cookie: sessionJar().getCookieStringSync(PLAYBACK_URL) });
-        saveSession(changed || !ok);
+        currentDevice = Object.freeze({ ...currentDevice, session,
+            ...(changed ? { cookie_jar: activeJar.serializeSync(), cookie: playbackCookie } : {}) });
+        // Cookie 变化立即落盘，常规失败/统计走 30s 节流，避免 15 步兜底瀑布流连续同步写盘
+        saveSession(changed);
         return { ...registrar.diagnostics(device, url), set_cookie: update, cookie_changed: changed };
     };
 

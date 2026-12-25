@@ -192,8 +192,9 @@ app.get('/api/recommend', async (req, res) => {
     const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const data = await dramaService.getRecommendations({ cursor, refresh, mode });
     if (Array.isArray(data?.results) && data.results.length > 0) {
+      const progressMap = storeService.getSeriesProgressMap(data.results.map(item => item.series_id));
       data.results = data.results.map(item => {
-        const progress = storeService.getSeriesProgress(item.series_id);
+        const progress = progressMap.get(String(item.series_id));
         return progress?.episode_index
           ? { ...item, watched_index: progress.episode_index }
           : item;
@@ -304,6 +305,24 @@ app.get('/api/history', async (_req, res) => {
   res.json(storeService.getHistory());
 });
 
+app.delete('/api/history/:seriesId', async (req, res) => {
+  try {
+    const result = await storeService.removeHistoryItem(req.params.seriesId);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    sendApiError(res, err);
+  }
+});
+
+app.delete('/api/history', async (_req, res) => {
+  try {
+    const result = await storeService.clearHistory();
+    res.json({ success: true, ...result });
+  } catch (err) {
+    sendApiError(res, err);
+  }
+});
+
 app.post('/api/progress', async (req, res) => {
   try {
     const item = req.body;
@@ -351,9 +370,16 @@ app.post('/api/account/login/poll', async (req, res) => {
       dramaService.clearRecommendSessions();
       const profilePromise = account.profile({ timeoutMs: 2500 }).catch(() => null);
       const syncPromise = syncService.syncBidirectional({ mode: 'auto', pushLimit: 20, timeoutMs: 3000 }).catch(() => null);
+      const withTimeout = (promise, ms) => {
+        let timer;
+        return Promise.race([
+          promise,
+          new Promise(resolve => { timer = setTimeout(() => resolve(null), ms); timer.unref?.(); }),
+        ]).finally(() => clearTimeout(timer));
+      };
       const [profileRes, syncRes] = await Promise.all([
-        Promise.race([profilePromise, new Promise(resolve => setTimeout(() => resolve(null), 2000))]),
-        Promise.race([syncPromise, new Promise(resolve => setTimeout(() => resolve(null), 3000))]),
+        withTimeout(profilePromise, 2000),
+        withTimeout(syncPromise, 3000),
       ]);
       if (profileRes?.user?.name) {
         result.user = { ...result.user, ...profileRes.user };

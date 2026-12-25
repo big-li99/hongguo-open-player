@@ -171,6 +171,30 @@ function createProgressSyncService(options = {}) {
   let inFlightMerge = null;
   const lastUploadedBySeries = new Map();
   const inFlightUploads = new Set();
+  const seriesUploadChains = new Map(); // seriesId -> { active: Promise, pending: { progress, immediate } | null }
+
+  function recordLastUploaded(sid, entry) {
+    lastUploadedBySeries.delete(sid);
+    lastUploadedBySeries.set(sid, entry);
+    while (lastUploadedBySeries.size > 500) {
+      lastUploadedBySeries.delete(lastUploadedBySeries.keys().next().value);
+    }
+  }
+
+  async function raceWithTimeout(promise, timeoutMs, fallbackValue = undefined) {
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise(resolve => {
+          timer = setTimeout(() => resolve(fallbackValue), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   function getStatus() {
     return {
@@ -185,8 +209,8 @@ function createProgressSyncService(options = {}) {
     };
   }
 
-  async function pullAndMergeLocal({ timeoutMs = 10000 } = {}) {
-    const cloudRes = await accountService.history({ timeoutMs });
+  async function pullAndMergeLocal({ timeoutMs = 10000, enrich = true } = {}) {
+    const cloudRes = await accountService.history({ timeoutMs, enrich });
     if (!cloudRes?.success) {
       const authInvalid = Boolean(cloudRes?.need_login || cloudRes?.auth_failed);
       if (authInvalid) {
@@ -208,6 +232,7 @@ function createProgressSyncService(options = {}) {
     needRelogin = false;
     lastPullAt = now();
     const localList = storeService.getHistory();
+    const deletedMap = typeof storeService.getDeletedHistory === 'function' ? storeService.getDeletedHistory() : Object.create(null);
     const localMap = new Map(localList.map(item => [String(item.series_id), item]));
     const cloudMap = new Map((cloudRes.items || []).map(item => [String(item.series_id), item]));
     const allIds = new Set([...localMap.keys(), ...cloudMap.keys()]);
@@ -220,6 +245,14 @@ function createProgressSyncService(options = {}) {
     for (const sid of allIds) {
       const local = localMap.get(sid) || null;
       const cloud = cloudMap.get(sid) || null;
+      // 若本地已删除该剧且云端记录并未比删除时间更新，则跳过合并防止复活
+      if (!local && cloud) {
+        const deletedAt = Number(deletedMap[sid]) || 0;
+        const cloudAt = Number(cloud.watched_at) || 0;
+        if (deletedAt > 0 && cloudAt <= deletedAt) {
+          continue;
+        }
+      }
       const { winner, merged } = resolveProgressConflict(local, cloud);
       if (winner === 'cloud') {
         cloudWinIds.add(sid);
@@ -304,6 +337,10 @@ function createProgressSyncService(options = {}) {
     }
     syncing = true;
     try {
+      // 等待在途单条进度上报完成，避免双向拉取读到旧云端状态造成陈旧合并或重复上传
+      if (inFlightUploads.size > 0) {
+        await raceWithTimeout(Promise.allSettled([...inFlightUploads]), Math.min(2000, timeoutMs));
+      }
       const pullResult = await pullAndMergeLocal({ timeoutMs });
       if (!pullResult.success) {
         return {
@@ -324,7 +361,7 @@ function createProgressSyncService(options = {}) {
           const syncedAt = now();
           await storeService.markProgressSynced(uploadRes.uploaded, syncedAt);
           for (const item of uploadRes.uploaded) {
-            lastUploadedBySeries.set(String(item.series_id), {
+            recordLastUploaded(String(item.series_id), {
               at: syncedAt,
               episodeIndex: Number(item.episode_index) || 1,
               positionSec: Number(item.position_sec) || 0,
@@ -386,20 +423,21 @@ function createProgressSyncService(options = {}) {
     return task;
   }
 
-  async function syncForSeriesOpen(_seriesId, { timeoutMs = 1500, cacheTtlMs = 15000 } = {}) {
+  async function syncForSeriesOpen(_seriesId, { timeoutMs = 600, cacheTtlMs = 15000 } = {}) {
     if (!accountService.loggedIn() || needRelogin) return { skipped: true };
     if (lastPullAt > 0 && now() - lastPullAt < cacheTtlMs) return { skipped: true, cached: true };
     if (inFlightSync) {
-      await Promise.race([inFlightSync.catch(() => {}), new Promise(resolve => setTimeout(resolve, timeoutMs))]);
+      await raceWithTimeout(inFlightSync.catch(() => {}), timeoutMs);
       return { joined: true };
     }
     if (inFlightMerge) {
-      await Promise.race([inFlightMerge.catch(() => {}), new Promise(resolve => setTimeout(resolve, timeoutMs))]);
+      await raceWithTimeout(inFlightMerge.catch(() => {}), timeoutMs);
       return { joined: true };
     }
     const task = (async () => {
       try {
-        const result = await pullAndMergeLocal({ timeoutMs });
+        // 开剧已有剧集详情，跳过冗余的 multi-detail 标题补全，加快云端进度对齐
+        const result = await pullAndMergeLocal({ timeoutMs: Math.max(timeoutMs, 2500), enrich: false });
         if (result.success && !needRelogin) {
           lastSyncAt = lastSyncAt || now();
         }
@@ -412,7 +450,7 @@ function createProgressSyncService(options = {}) {
       if (inFlightMerge === task) inFlightMerge = null;
     });
     inFlightMerge = task;
-    await Promise.race([task, new Promise(resolve => setTimeout(resolve, timeoutMs))]);
+    await raceWithTimeout(task, timeoutMs);
     return { checked: true };
   }
 
@@ -453,44 +491,71 @@ function createProgressSyncService(options = {}) {
     if (!accountService.loggedIn() || needRelogin) return Promise.resolve({ skipped: true });
     if (!shouldUploadProgress(progress, immediate)) return Promise.resolve({ throttled: true });
 
-    const task = (async () => {
-      const sid = String(progress.series_id);
-      const result = await accountService.reportProgress({
-        seriesId: sid,
-        vid: String(progress.vid),
-        episodeIndex: progress.episode_index,
-        positionSec: progress.position_sec,
-        durationSec: progress.duration_sec,
-        episodeCount: progress.episode_count,
-        updatedAt: progress.updated_at,
-      });
-      if (result?.success) {
-        const syncedAt = now();
-        needRelogin = false;
-        lastError = '';
-        lastSyncAt = syncedAt;
-        lastUploadedBySeries.set(sid, {
-          at: syncedAt,
-          episodeIndex: Number(progress.episode_index) || 1,
-          positionSec: Number(progress.position_sec) || 0,
+    const sid = String(progress.series_id);
+    const uploadSingle = async (item) => {
+      try {
+        const result = await accountService.reportProgress({
+          seriesId: sid,
+          vid: String(item.vid),
+          episodeIndex: item.episode_index,
+          positionSec: item.position_sec,
+          durationSec: item.duration_sec,
+          episodeCount: item.episode_count,
+          updatedAt: item.updated_at,
         });
-        await storeService.markProgressSynced([progress], syncedAt).catch(() => {});
-        return { success: true };
+        if (result?.success) {
+          const syncedAt = now();
+          needRelogin = false;
+          lastError = '';
+          lastSyncAt = syncedAt;
+          recordLastUploaded(sid, {
+            at: syncedAt,
+            episodeIndex: Number(item.episode_index) || 1,
+            positionSec: Number(item.position_sec) || 0,
+          });
+          await storeService.markProgressSynced([item], syncedAt).catch(() => {});
+          return { success: true };
+        }
+        if (result?.need_login || result?.auth_failed) {
+          needRelogin = true;
+          lastError = '登录态已失效，请重新扫码登录';
+        }
+        return { success: false };
+      } catch (error) {
+        logger.warn('ProgressSync', `单条进度上报异常: ${error.message}`);
+        return { success: false };
       }
-      if (result?.need_login || result?.auth_failed) {
-        needRelogin = true;
-        lastError = '登录态已失效，请重新扫码登录';
+    };
+
+    // 按 series_id 串行化并合并最新状态，避免连续 seek/切集/暂停并发请求乱序覆盖云端新进度
+    const existing = seriesUploadChains.get(sid);
+    if (existing) {
+      existing.pending = progress;
+      return existing.active;
+    }
+
+    const state = { active: null, pending: progress };
+    const runner = (async () => {
+      let lastRes = { skipped: true };
+      while (state.pending) {
+        const nextItem = state.pending;
+        state.pending = null;
+        if (!accountService.loggedIn() || needRelogin) {
+          lastRes = { skipped: true };
+          break;
+        }
+        lastRes = await uploadSingle(nextItem);
       }
-      return { success: false };
-    })().catch(error => {
-      logger.warn('ProgressSync', `单条进度上报异常: ${error.message}`);
-      return { success: false };
-    }).finally(() => {
-      inFlightUploads.delete(task);
+      return lastRes;
+    })().finally(() => {
+      inFlightUploads.delete(runner);
+      if (seriesUploadChains.get(sid) === state) seriesUploadChains.delete(sid);
     });
 
-    inFlightUploads.add(task);
-    return task;
+    state.active = runner;
+    seriesUploadChains.set(sid, state);
+    inFlightUploads.add(runner);
+    return runner;
   }
 
   async function flushPending({ timeoutMs = 1500 } = {}) {
@@ -510,7 +575,7 @@ function createProgressSyncService(options = {}) {
       }
       return { flushed: true };
     })();
-    await Promise.race([work.catch(() => {}), new Promise(resolve => setTimeout(resolve, timeoutMs))]);
+    await raceWithTimeout(work.catch(() => {}), timeoutMs);
     return { done: true };
   }
 
@@ -525,6 +590,7 @@ function createProgressSyncService(options = {}) {
     inFlightSync = null;
     inFlightMerge = null;
     lastUploadedBySeries.clear();
+    seriesUploadChains.clear();
   }
 
   return {

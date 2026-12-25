@@ -170,3 +170,76 @@ test('store merges cloud history without overwriting newer local updates and tra
   assert.equal(store.getPendingSyncCount(), 0);
   assert.equal(store.getSeriesProgress('7500000000000000020').synced_at, 6000);
 });
+
+test('store supports local history deletion tombstones, batch progress lookup, and input sanitization', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'player-tombstone-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(dir);
+
+  await store.updateProgress({
+    series_id: '7500000000000000101',
+    series_title: '测试短剧A',
+    cover: 'javascript:alert(1)',
+    episode_index: 2,
+    position_sec: 15,
+    updated_at: 1000,
+  });
+  await store.updateProgress({
+    series_id: '7500000000000000102',
+    series_title: '测试短剧B',
+    cover: 'https://img.example/b.jpg',
+    episode_index: 4,
+    position_sec: 22,
+    updated_at: 2000,
+  });
+
+  // Invalid javascript: cover must be stripped
+  assert.equal(store.getSeriesProgress('7500000000000000101').cover, '');
+  assert.equal(store.getSeriesProgress('7500000000000000102').cover, 'https://img.example/b.jpg');
+
+  // Batch lookup
+  const batchMap = store.getSeriesProgressMap(['7500000000000000101', '7500000000000000102', '999999']);
+  assert.equal(batchMap.size, 2);
+  assert.equal(batchMap.get('7500000000000000102').episode_index, 4);
+
+  // Remove one item with tombstone at ts=5000
+  const rmRes = await store.removeHistoryItem('7500000000000000101', 5000);
+  assert.equal(rmRes.removed, true);
+  assert.equal(store.getSeriesProgress('7500000000000000101'), null);
+
+  // Cloud merge with older timestamp (4000 <= 5000) must NOT resurrect the deleted item
+  const appliedOld = await store.applyCloudMergedHistory([
+    {
+      record: {
+        series_id: '7500000000000000101',
+        series_title: '测试短剧A',
+        episode_index: 3,
+        position_sec: 10,
+        updated_at: 4000,
+      },
+    },
+  ]);
+  assert.deepEqual(appliedOld, []);
+  assert.equal(store.getSeriesProgress('7500000000000000101'), null);
+
+  // Cloud merge with newer timestamp (6000 > 5000, e.g. user re-watched on phone) restores cleanly
+  const appliedNew = await store.applyCloudMergedHistory([
+    {
+      record: {
+        series_id: '7500000000000000101',
+        series_title: '测试短剧A',
+        episode_index: 5,
+        position_sec: 20,
+        updated_at: 6000,
+      },
+    },
+  ]);
+  assert.deepEqual(appliedNew, ['7500000000000000101']);
+  assert.equal(store.getSeriesProgress('7500000000000000101').episode_index, 5);
+
+  // Clear all history records tombstones for every cleared series
+  const cleared = await store.clearHistory(9000);
+  assert.equal(cleared.cleared, 2);
+  assert.equal(store.getHistory().length, 0);
+  assert.equal(store.getDeletedHistory()['7500000000000000102'], 9000);
+});

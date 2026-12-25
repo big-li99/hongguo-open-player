@@ -2,12 +2,18 @@
 // 红果账号服务：官网扫码登录 + 凭据安全存储 + 云端观看进度读写（严格与播放/搜索匿名设备隔离）。
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
+const https = require('node:https');
 const path = require('node:path');
 const axios = require('axios');
+const { Cookie } = require('tough-cookie');
 const logger = require('../services/logger');
 const { signedAccountRequest } = require('./app-source');
 const { getPlaybackDevice } = require('./playback-device');
+
+const accountHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 12, maxFreeSockets: 6 });
+const PASSPORT_API_COOKIE_RE = /^(sessionid|sessionid_ss|sid_guard|sid_tt|uid_tt|uid_tt_ss|odin_tt|d_ticket|cmpl_token|ttwid|install_id|store-region|store-region-src|passport_[a-z0-9_]+|multi_sids)$/i;
 
 const WEB_BASE = 'https://hongguoduanju.com';
 const WEB_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36';
@@ -163,26 +169,30 @@ class CookieJar {
   absorb(setCookie) {
     const list = Array.isArray(setCookie) ? setCookie : typeof setCookie === 'string' ? [setCookie] : [];
     for (const raw of list) {
-      const parts = String(raw).split(';');
-      const pair = parts[0].trim();
-      const eq = pair.indexOf('=');
-      if (eq <= 0) continue;
-      const name = pair.slice(0, eq).trim();
-      const value = pair.slice(eq + 1).trim();
+      const parsed = Cookie.parse(String(raw || ''));
+      if (!parsed || !parsed.key) continue;
+      const name = parsed.key.trim();
+      const value = String(parsed.value || '').trim();
       let expiresAt = null;
-      for (const attr of parts.slice(1)) {
-        const [key, ...rest] = attr.trim().split('=');
-        const val = rest.join('=').trim();
-        if (/^max-age$/i.test(key)) {
-          const seconds = Number(val);
-          if (Number.isFinite(seconds)) expiresAt = seconds <= 0 ? -1 : this.now() + seconds * 1000;
+      if (parsed.maxAge !== undefined && parsed.maxAge !== null) {
+        if (parsed.maxAge === '-Infinity' || Number(parsed.maxAge) <= 0) {
+          expiresAt = -1;
+        } else if (Number.isFinite(Number(parsed.maxAge))) {
+          expiresAt = this.now() + Number(parsed.maxAge) * 1000;
         }
+      } else if (parsed.expires && parsed.expires !== 'Infinity' && parsed.expires instanceof Date) {
+        const ts = parsed.expires.getTime();
+        if (Number.isFinite(ts)) expiresAt = ts <= this.now() ? -1 : ts;
       }
       if (expiresAt === -1 || !value) {
         this.map.delete(name);
         continue;
       }
-      this.map.set(name, { value, expiresAt });
+      this.map.set(name, {
+        value,
+        expiresAt,
+        domain: parsed.domain ? parsed.domain.toLowerCase() : '',
+      });
     }
   }
 
@@ -196,6 +206,23 @@ class CookieJar {
   cookieString() {
     this.prune();
     return [...this.map.entries()].map(([name, entry]) => `${name}=${entry.value}`).join('; ');
+  }
+
+  apiCookieString(baseCookie = '') {
+    this.prune();
+    const merged = new Map();
+    for (const part of String(baseCookie || '').split(';')) {
+      const trimmed = part.trim();
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) merged.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+    }
+    for (const [name, entry] of this.map) {
+      const isApiDomain = entry.domain && (entry.domain === 'fqnovel.com' || entry.domain.endsWith('.fqnovel.com'));
+      if (PASSPORT_API_COOKIE_RE.test(name) || isApiDomain) {
+        merged.set(name, entry.value);
+      }
+    }
+    return [...merged.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
   }
 
   get(name) {
@@ -255,24 +282,35 @@ function createCredentialStore(dataDir, now = Date.now) {
     file,
     encrypted: Boolean(safeStorage),
     load() {
-      let raw;
-      try {
-        raw = fs.readFileSync(file, 'utf8');
-      } catch (error) {
-        if (error.code === 'ENOENT') return null;
-        throw error;
+      let lastError = null;
+      for (const target of [file, `${file}.bak`]) {
+        let raw;
+        try {
+          raw = fs.readFileSync(target, 'utf8');
+        } catch (error) {
+          if (error.code === 'ENOENT') continue;
+          lastError = error;
+          continue;
+        }
+        try {
+          const envelope = JSON.parse(raw);
+          let json;
+          if (envelope?.encrypted) {
+            if (!safeStorage) throw Object.assign(new Error('凭据已加密但当前环境无法解密'), { code: 'CREDENTIAL_LOCKED' });
+            json = safeStorage.decryptString(Buffer.from(envelope.data, 'base64')).toString('utf8');
+          } else {
+            json = envelope?.data;
+          }
+          const payload = typeof json === 'string' ? JSON.parse(json) : json;
+          if (!payload || typeof payload !== 'object' || !payload.cookies) continue;
+          return payload;
+        } catch (error) {
+          if (error?.code === 'CREDENTIAL_LOCKED') throw error;
+          lastError = error;
+        }
       }
-      const envelope = JSON.parse(raw);
-      let json;
-      if (envelope?.encrypted) {
-        if (!safeStorage) throw Object.assign(new Error('凭据已加密但当前环境无法解密'), { code: 'CREDENTIAL_LOCKED' });
-        json = safeStorage.decryptString(Buffer.from(envelope.data, 'base64')).toString('utf8');
-      } else {
-        json = envelope?.data;
-      }
-      const payload = typeof json === 'string' ? JSON.parse(json) : json;
-      if (!payload || typeof payload !== 'object' || !payload.cookies) return null;
-      return payload;
+      if (lastError) throw lastError;
+      return null;
     },
     save(payload) {
       fs.mkdirSync(dataDir, { recursive: true });
@@ -280,13 +318,17 @@ function createCredentialStore(dataDir, now = Date.now) {
       const envelope = safeStorage
         ? { version: 1, encrypted: true, data: safeStorage.encryptString(json).toString('base64') }
         : { version: 1, encrypted: false, data: json };
-      const temp = `${file}.tmp`;
-      fs.writeFileSync(temp, JSON.stringify(envelope), { encoding: 'utf8', mode: 0o600 });
+      const temp = `${file}.${crypto.randomUUID()}.tmp`;
       try {
-        fs.copyFileSync(file, `${file}.bak`);
-        fs.chmodSync(`${file}.bak`, 0o600);
-      } catch (_) {}
-      fs.renameSync(temp, file);
+        fs.writeFileSync(temp, JSON.stringify(envelope), { encoding: 'utf8', mode: 0o600 });
+        try {
+          fs.copyFileSync(file, `${file}.bak`);
+          fs.chmodSync(`${file}.bak`, 0o600);
+        } catch (_) {}
+        fs.renameSync(temp, file);
+      } finally {
+        try { if (fs.existsSync(temp)) fs.rmSync(temp, { force: true }); } catch (_) {}
+      }
     },
     remove() {
       for (const target of [file, `${file}.bak`, `${file}.tmp`]) {
@@ -402,11 +444,12 @@ function createAccountService(options = {}) {
       ? credentials.device
       : await identityProvider();
     const signed = signedAccountRequest(apiPath, values, identity, { payload, gzip, host });
-    const cookieParts = [str(identity.cookie), jar.cookieString()].filter(Boolean);
+    const cookieHeader = jar.apiCookieString(str(identity.cookie));
     const response = await apiTransport({
+      httpsAgent: accountHttpsAgent,
       url: signed.url,
       method: payload !== null ? 'POST' : 'GET',
-      headers: { ...signed.headers, Cookie: cookieParts.join('; ') },
+      headers: { ...signed.headers, Cookie: cookieHeader },
       data: signed.body || undefined,
       timeout: timeoutMs,
       signal: AbortSignal.timeout(timeoutMs),
@@ -670,10 +713,20 @@ function createAccountService(options = {}) {
   async function history({ timeoutMs = REQUEST_TIMEOUT, limit = 50, enrich = true } = {}) {
     if (!loggedIn()) return needLogin();
     try {
-      const payload = await apiRequest('/reading/bookapi/read_progress/list/v1/', {
-        book_types: '2',
-        limit: String(limit),
-      }, { timeoutMs });
+      const [progressRes, historyRes] = await Promise.allSettled([
+        apiRequest('/reading/bookapi/read_progress/list/v1/', {
+          book_types: '2',
+          limit: String(limit),
+        }, { timeoutMs }),
+        apiRequest('/reading/bookapi/read_history/list/v1/', {
+          book_type: '2', limit: '0', offset: '0', last_min_read_timestamp_ms: '0',
+          full_field: 'true', is_first_load: 'true', query_soft_deleted: 'false',
+        }, { timeoutMs }),
+      ]);
+      if (progressRes.status === 'rejected') {
+        throw progressRes.reason;
+      }
+      const payload = progressRes.value;
       const data = payload?.data || {};
       const rows = Array.isArray(payload?.video_data) ? payload.video_data
         : Array.isArray(data.video_data) ? data.video_data
@@ -681,15 +734,11 @@ function createAccountService(options = {}) {
       const progressItems = rows.map(mapProgressRow).filter(Boolean);
 
       let historyItems = [];
-      try {
-        const histPayload = await apiRequest('/reading/bookapi/read_history/list/v1/', {
-          book_type: '2', limit: '0', offset: '0', last_min_read_timestamp_ms: '0',
-          full_field: 'true', is_first_load: 'true', query_soft_deleted: 'false',
-        }, { timeoutMs });
-        const list = Array.isArray(histPayload?.data?.data_list) ? histPayload.data.data_list : [];
+      if (historyRes.status === 'fulfilled') {
+        const list = Array.isArray(historyRes.value?.data?.data_list) ? historyRes.value.data.data_list : [];
         historyItems = list.filter(row => row && !row.is_delete).map(mapProgressRow).filter(Boolean);
-      } catch (histErr) {
-        logger.warn('Account', `读取历史列表补充通道失败: ${safeMessage(histErr)}`);
+      } else {
+        logger.warn('Account', `读取历史列表补充通道失败: ${safeMessage(historyRes.reason)}`);
       }
 
       const mergedMap = new Map();
@@ -731,16 +780,18 @@ function createAccountService(options = {}) {
   }
 
   async function uploadSyncChunk(chunk, timeoutMs) {
-    await apiRequest('/reading/bookapi/read_history/update/v1/', {}, {
-      payload: serializeHistoryUpdateBody(chunk.map(entry => entry.history)),
-      gzip: false,
-      timeoutMs,
-    });
-    await apiRequest('/reading/bookapi/read_progress/upload/v1/', {}, {
-      payload: JSON.stringify({ books: chunk.map(entry => entry.book), write_mode: 1 }),
-      gzip: false,
-      timeoutMs,
-    });
+    await Promise.all([
+      apiRequest('/reading/bookapi/read_history/update/v1/', {}, {
+        payload: serializeHistoryUpdateBody(chunk.map(entry => entry.history)),
+        gzip: false,
+        timeoutMs,
+      }),
+      apiRequest('/reading/bookapi/read_progress/upload/v1/', {}, {
+        payload: JSON.stringify({ books: chunk.map(entry => entry.book), write_mode: 1 }),
+        gzip: false,
+        timeoutMs,
+      }),
+    ]);
   }
 
   async function reportProgress(item, { timeoutMs = REQUEST_TIMEOUT } = {}) {
