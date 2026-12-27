@@ -65,7 +65,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-15-intel
             arch: mac-arm64
             output: arm64
           - os: macos-15-intel
@@ -94,14 +94,25 @@ jobs:
             mingw-w64-clang-x86_64-pkgconf
       - name: Build decoder (macOS)
         if: runner.os == 'macOS' && steps.cache-bytevc2.outputs.cache-hit != 'true'
-        run: bash scripts/build-bytevc2.sh
+        run: |
+          if [ "${{ matrix.output }}" = "arm64" ] && [ "$(uname -m)" != "arm64" ]; then
+            echo "mac-arm64 ByteVC2 cache missed on $(uname -m) runner; switch mac-arm64 to macos-15 to rebuild." >&2
+            exit 1
+          fi
+          bash scripts/build-bytevc2.sh
       - name: Build decoder (Windows)
         if: runner.os == 'Windows' && steps.cache-bytevc2.outputs.cache-hit != 'true'
         shell: msys2 {0}
         run: bash scripts/build-bytevc2.sh
-      - name: Ensure executable permissions
+      - name: Ensure executable permissions and verify architecture
         if: runner.os == 'macOS'
-        run: chmod +x "build/bytevc2/${{ matrix.output }}/ffmpeg"
+        run: |
+          bin="build/bytevc2/${{ matrix.output }}/ffmpeg"
+          chmod +x "$bin"
+          info="$(file "$bin")"
+          echo "$info"
+          expected="${{ matrix.output == 'arm64' && 'arm64' || 'x86_64' }}"
+          echo "$info" | grep -q "$expected"
       - uses: actions/upload-artifact@v7
         with:
           name: bytevc2-${{ matrix.arch }}
