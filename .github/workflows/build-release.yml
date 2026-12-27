@@ -56,85 +56,11 @@ jobs:
         run: |
           node scripts/compute-release-version.js
 
-  build-bytevc2:
-    name: Build ByteVC2 decoder (${{ matrix.arch }})
+  build:
+    name: Build Native App (macOS arm64)
     needs: prep
     if: ${{ needs.prep.outputs.should_release == 'true' }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15-intel
-            arch: mac-arm64
-            output: arm64
-          - os: macos-15-intel
-            arch: mac-x64
-            output: x64
-          - os: windows-latest
-            arch: win-x64
-            output: x64
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Restore ByteVC2 decoder cache
-        id: cache-bytevc2
-        uses: actions/cache@v6
-        with:
-          path: build/bytevc2/${{ matrix.output }}
-          key: bytevc2-${{ matrix.arch }}-${{ hashFiles('scripts/build-bytevc2.sh', 'vendor/bytevc2/**') }}
-
-      - if: runner.os == 'Windows' && steps.cache-bytevc2.outputs.cache-hit != 'true'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: CLANG64
-          install: >-
-            make patch curl tar gzip diffutils
-            mingw-w64-clang-x86_64-clang
-            mingw-w64-clang-x86_64-pkgconf
-      - name: Build decoder (macOS)
-        if: runner.os == 'macOS' && steps.cache-bytevc2.outputs.cache-hit != 'true'
-        run: |
-          if [ "${{ matrix.output }}" = "arm64" ] && [ "$(uname -m)" != "arm64" ]; then
-            echo "mac-arm64 ByteVC2 cache missed on $(uname -m) runner; switch mac-arm64 to macos-15 to rebuild." >&2
-            exit 1
-          fi
-          bash scripts/build-bytevc2.sh
-      - name: Build decoder (Windows)
-        if: runner.os == 'Windows' && steps.cache-bytevc2.outputs.cache-hit != 'true'
-        shell: msys2 {0}
-        run: bash scripts/build-bytevc2.sh
-      - name: Ensure executable permissions and verify architecture
-        if: runner.os == 'macOS'
-        run: |
-          bin="build/bytevc2/${{ matrix.output }}/ffmpeg"
-          chmod +x "$bin"
-          info="$(file "$bin")"
-          echo "$info"
-          expected="${{ matrix.output == 'arm64' && 'arm64' || 'x86_64' }}"
-          echo "$info" | grep -q "$expected"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: bytevc2-${{ matrix.arch }}
-          path: build/bytevc2/${{ matrix.output }}/
-          if-no-files-found: error
-
-  build:
-    name: Build Native Apps (${{ matrix.platform }})
-    needs: [prep, build-bytevc2]
-    if: ${{ needs.prep.outputs.should_release == 'true' }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15-intel
-            platform: macos
-            build_cmd: npm run build:mac
-          - os: windows-latest
-            platform: windows
-            build_cmd: npm run build:win
-
+    runs-on: macos-26
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -145,6 +71,26 @@ jobs:
           node-version: 22.x
           cache: 'npm'
 
+      - name: Restore ByteVC2 decoder cache (mac-arm64)
+        id: cache-bytevc2
+        uses: actions/cache@v6
+        with:
+          path: build/bytevc2/arm64
+          key: bytevc2-mac-arm64-${{ hashFiles('scripts/build-bytevc2.sh', 'vendor/bytevc2/**') }}
+
+      - name: Build ByteVC2 decoder (macOS arm64)
+        if: steps.cache-bytevc2.outputs.cache-hit != 'true'
+        run: bash scripts/build-bytevc2.sh
+
+      - name: Ensure executable permissions and verify ByteVC2 decoder
+        run: |
+          bin="build/bytevc2/arm64/ffmpeg"
+          chmod +x "$bin"
+          info="$(file "$bin")"
+          echo "$info"
+          echo "$info" | grep -q "arm64"
+          "$bin" -hide_banner -decoders 2>&1 | grep -q ' bvc2 '
+
       - name: Cache Electron and electron-builder
         uses: actions/cache@v6
         with:
@@ -153,36 +99,13 @@ jobs:
             ~/.cache/electron-builder
             ~/Library/Caches/electron
             ~/Library/Caches/electron-builder
-            ~/AppData/Local/electron/Cache
-            ~/AppData/Local/electron-builder/Cache
-          key: ${{ runner.os }}-electron-builder-${{ hashFiles('package-lock.json') }}
+          key: ${{ runner.os }}-arm64-electron-builder-${{ hashFiles('package-lock.json') }}
           restore-keys: |
+            ${{ runner.os }}-arm64-electron-builder-
             ${{ runner.os }}-electron-builder-
 
       - name: Install dependencies
         run: npm ci
-
-      - name: Download macOS decoders
-        if: matrix.platform == 'macos'
-        uses: actions/download-artifact@v8
-        with:
-          pattern: bytevc2-mac-*
-          path: decoder-artifacts
-
-      - name: Arrange macOS decoders
-        if: matrix.platform == 'macos'
-        run: |
-          mkdir -p build/bytevc2/arm64 build/bytevc2/x64
-          cp decoder-artifacts/bytevc2-mac-arm64/ffmpeg build/bytevc2/arm64/ffmpeg
-          cp decoder-artifacts/bytevc2-mac-x64/ffmpeg build/bytevc2/x64/ffmpeg
-          chmod +x build/bytevc2/{arm64,x64}/ffmpeg
-
-      - name: Download Windows decoder
-        if: matrix.platform == 'windows'
-        uses: actions/download-artifact@v8
-        with:
-          name: bytevc2-win-x64
-          path: build/bytevc2/x64
 
       - name: Sync package version
         shell: bash
@@ -192,24 +115,23 @@ jobs:
       - name: Run offline regression tests
         run: npm run test:unit
 
-      - name: Build platform packages
+      - name: Build macOS arm64 packages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ${{ matrix.build_cmd }}
+        run: npm run build:mac:arm64
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: artifacts-${{ matrix.platform }}
+          name: artifacts-macos-arm64
           path: |
             dist-electron/*.dmg
-            dist-electron/*.exe
             dist-electron/*.zip
           if-no-files-found: error
           retention-days: 1
 
   build-update:
-    name: Build Cross-Platform Update Bundle (app.asar.gz)
+    name: Build Hot-Update Bundle (app.asar.gz)
     needs: prep
     if: ${{ needs.prep.outputs.should_release == 'true' }}
     runs-on: ubuntu-24.04
@@ -277,32 +199,25 @@ jobs:
         with:
           tag_name: ${{ needs.prep.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: "红果开源播放器 多平台原生桌面版 ${{ needs.prep.outputs.tag }}"
+          name: "红果开源播放器 macOS (Apple Silicon) 原生桌面版 ${{ needs.prep.outputs.tag }}"
           draft: false
           prerelease: false
           generate_release_notes: true
           body: |
-            ### 🎬 红果开源播放器 多平台原生桌面版 ${{ needs.prep.outputs.tag }}
+            ### 🎬 红果开源播放器 macOS (Apple Silicon) 原生桌面版 ${{ needs.prep.outputs.tag }}
 
-            专为 macOS 与 Windows 平台打造的原生多端桌面应用，开箱即用，无需打开任何网页浏览器。
+            专为 macOS Apple Silicon (M 系列芯片) 打造的原生桌面应用，开箱即用，无需打开任何网页浏览器。
 
             #### ✨ 核心特性：
-            - 🖥️ **macOS & Windows 原生双平台**：macOS (Apple Silicon & Intel) + Windows (x64) 全面覆盖；
+            - 🖥️ **macOS Apple Silicon 原生应用**：专为 M1/M2/M3/M4 芯片优化，内置热更新支持；
             - 🍿 **全集免费秒播**：免手机登录，突破网页试看限制，整部 80~100+ 集无缝畅播；
             - ⚡ **MP4 CENC 实时流式解密**：原生级内存实时解密与 8 路并发 Range 下载加速，极速起播；
             - 🎬 **沉浸式竖屏影院**：专为短剧定制的 9:16 沉浸比例，键盘 ↑/↓ 秒切集数，空格暂停，左右快进；
             - 💾 **观影进度记忆**：自动记录各剧集播放进度，支持剧目收藏与分类检索。
 
             #### 📥 下载安装方式：
-            - **Windows (x64)**：
-              - 安装向导版：下载 `hongguo-open-player-*-win-x64-setup.exe`，双击根据向导安装，自动创建桌面与开始菜单快捷方式。
-              - 单文件便携版：下载 `hongguo-open-player-*-win-x64-portable.exe`，双击直接运行。
-              - 绿色免安装 ZIP：下载 `hongguo-open-player-*-win-x64.zip`，解压后双击 `红果开源播放器.exe` 直接运行。
             - **macOS (Apple Silicon M1/M2/M3/M4)**：
               - 安装镜像：下载 `hongguo-open-player-*-mac-arm64.dmg`，双击拖入 `Applications` 即可。
               - 免安装 ZIP：下载 `hongguo-open-player-*-mac-arm64.zip`，解压后直接运行。
-            - **macOS (Intel x64)**：
-              - 安装镜像：下载 `hongguo-open-player-*-mac-x64.dmg`，双击拖入 `Applications` 即可。
-              - 免安装 ZIP：下载 `hongguo-open-player-*-mac-x64.zip`，解压后直接运行。
           files: |
             release-assets/*
