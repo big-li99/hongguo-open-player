@@ -16,8 +16,9 @@ function readBootParam(name) {
 
 // 自动识别 macOS / Windows / Linux 宿主平台并注入 root class
 const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.userAgentData && navigator.userAgentData.platform === 'macOS');
+const isWindows = !isMac && /Windows/i.test(navigator.userAgent);
 const isDesktop = /Electron\//.test(navigator.userAgent);
-document.documentElement.classList.add(isDesktop ? (isMac ? 'platform-mac' : /Windows/i.test(navigator.userAgent) ? 'platform-win' : 'platform-linux') : 'platform-browser');
+document.documentElement.classList.add(isDesktop ? (isMac ? 'platform-mac' : isWindows ? 'platform-win' : 'platform-linux') : 'platform-browser');
 if (isMiniMode) document.documentElement.classList.add('mini-window');
 
 const app = createApp({
@@ -25,21 +26,53 @@ const app = createApp({
     // 视图模式与导航状态
     const viewMode = ref('catalog'); // 'catalog' | 'theater'
     const currentTab = ref('recommend'); // 'recommend' | 'hot-drama' | 'actors' | 'real-drama' | 'comic-drama' | 'ai-drama' | 'history' | 'favorites' | 'search'
+    let previousTab = 'recommend';
+    const sidebarCollapsed = ref(readLocalPreference('hongguo.ui.navCollapsed', '0') === '1');
     const searchKeyword = ref('');
+    const activeSearchQuery = ref('');
+    const searchInputEl = ref(null);
+    const mainScrollEl = ref(null);
+    const loadMoreSentinel = ref(null);
+    const episodeGridEl = ref(null);
+    const showBackToTop = ref(false);
     const searchHistory = ref([]);
     const showSearchHistory = ref(false);
     let searchHistoryRevision = 0;
     let searchHistoryQueue = Promise.resolve();
     const hotTags = ref(['离婚', '战神', '重生', '逆袭', '神医', '千金', '豪门', '甜宠']);
 
+    const TAB_TITLES = {
+      recommend: '精选推荐',
+      'hot-drama': '热门榜单',
+      actors: '剧星榜',
+      'real-drama': '真人短剧',
+      'comic-drama': '精品漫剧',
+      'ai-drama': 'AI 短剧',
+      history: '观影历史',
+      favorites: '我的收藏',
+      search: '搜索结果'
+    };
+    const currentTabTitle = computed(() => TAB_TITLES[currentTab.value] || '');
+
+    function toggleNavSidebar() {
+      sidebarCollapsed.value = !sidebarCollapsed.value;
+      writeLocalPreference('hongguo.ui.navCollapsed', sidebarCollapsed.value ? '1' : '0');
+    }
+
     // 目录与短剧列表
     const currentDramas = ref([]);
     const currentPage = ref(1);
     const loadingCatalog = ref(false);
+    const loadingMoreCatalog = ref(false);
     const catalogError = ref(null);
+    const catalogMoreError = ref('');
     const hasMore = ref(false);
     let catalogRequest = 0;
     let submittedKeyword = '';
+
+    // 推荐页「继续观看」横滑栏 & 卡片快捷收藏集合
+    const continueWatchingList = ref([]);
+    const favoriteIds = ref(new Set());
 
     // 官方推荐流状态
     const recommendCursor = ref('');
@@ -62,6 +95,9 @@ const app = createApp({
     const actorHasMore = ref(false);
     const actorRankDate = ref('');
     const loadingActors = ref(false);
+    const loadingMoreActors = ref(false);
+    const actorError = ref('');
+    const actorMoreError = ref('');
     const activeActor = ref(null);
     const activeActorDetail = ref(null);
     const actorWorks = ref([]);
@@ -86,6 +122,7 @@ const app = createApp({
     const currentTime = ref(0);
     const duration = ref(0);
     const bufferedPercent = ref(0);
+    const SPEED_STEPS = ['0.75', '1.0', '1.25', '1.5', '2.0'];
     const playbackRate = ref('1.0');
     const showSpeedMenu = ref(false);
     function selectSpeed(rate) {
@@ -93,9 +130,21 @@ const app = createApp({
       savePreferences({ playbackRate: rate });
       showSpeedMenu.value = false;
       changeSpeed();
+      showOSD(`${rate}x 倍速`, 'speed');
+    }
+    function stepPlaybackSpeed(delta) {
+      const idx = SPEED_STEPS.indexOf(String(playbackRate.value));
+      const base = idx === -1 ? 1 : idx;
+      const nextIdx = Math.max(0, Math.min(SPEED_STEPS.length - 1, base + delta));
+      selectSpeed(SPEED_STEPS[nextIdx]);
     }
     const volume = ref(1.0);
     const isMuted = ref(false);
+    const volumeIconId = computed(() => (
+      (isMuted.value || Number(volume.value) <= 0)
+        ? '#ic-volume-mute'
+        : (Number(volume.value) < 0.5 ? '#ic-volume-low' : '#ic-volume')
+    ));
     const videoResolution = ref({ width: 0, height: 0 });
 
     // ================= 摸鱼小窗 (Mini Player) =================
@@ -107,6 +156,7 @@ const app = createApp({
     let miniWasPlayingBeforeHide = false;
     const miniWindowActive = ref(false);
     let miniActiveToastAt = 0;
+    let miniWheelSaveTimer = null;
     const MINI_OPACITIES = [1, 0.9, 0.75, 0.55, 0.35];
     const MINI_SPEEDS = ['1.0', '1.25', '1.5', '2.0', '0.75'];
 
@@ -151,10 +201,13 @@ const app = createApp({
     let theaterRequest = 0;
     let catalogScrollTop = 0;
     let fullscreenExitAt = 0;
+    let sidebarWasOpenBeforeFullscreen = null;
     const toastText = ref('');
     const osdMessage = ref('');
+    const osdIcon = ref('');
     let toastTimer, osdTimer;
     const sidebarOpen = ref(true);
+    const episodeSortDesc = ref(false);
     const isScrubbing = ref(false);
     const isFullscreen = ref(false);
     const isControlsHidden = ref(false);
@@ -162,12 +215,13 @@ const app = createApp({
     const previewTime = ref(0);
     const previewPercent = ref(0);
     const showPreview = ref(false);
+    const previewTooltipLeft = computed(() => `clamp(28px, ${previewPercent.value}%, calc(100% - 28px))`);
     const showDramaDetailModal = ref(false);
     const relatedSeasons = ref([]);
     const isCheckingSeasons = ref(false);
     const seriesBaseTitle = ref('');
     const showSeasonsModal = ref(false);
-    const sidebarTab = ref('episodes'); // 'episodes' | 'seasons'
+    const sidebarTab = ref('episodes'); // 'episodes' | 'seasons' | 'detail'
     const titleCopied = ref(false);
     let titleCopiedTimer = null;
     const seasonsCache = new Map();
@@ -1094,8 +1148,10 @@ const app = createApp({
         setControlsHidden(false);
       }
       clearTimeout(controlsHideTimer);
+      if (showDanmakuSettings.value || showSpeedMenu.value) return;
       if ((isFullscreen.value || isMiniMode) && isPlaying.value && !isScrubbing.value) {
         controlsHideTimer = setTimeout(() => {
+          if (showDanmakuSettings.value || showSpeedMenu.value) return;
           if ((isFullscreen.value || isMiniMode) && isPlaying.value && !isScrubbing.value) {
             setControlsHidden(true);
           }
@@ -1136,19 +1192,29 @@ const app = createApp({
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => { toastText.value = ''; }, 4000);
     }
-    function showOSD(message) {
+    function showOSD(message, icon = '') {
       osdMessage.value = message;
+      osdIcon.value = icon;
       clearTimeout(osdTimer);
-      osdTimer = setTimeout(() => { osdMessage.value = ''; }, 1000);
+      osdTimer = setTimeout(() => { osdMessage.value = ''; osdIcon.value = ''; }, 1000);
     }
     function fullscreenChanged() {
       const active = Boolean(typeof document !== 'undefined' && document.fullscreenElement);
+      const prev = isFullscreen.value;
       isFullscreen.value = active;
       if (!active) {
         fullscreenExitAt = Date.now();
+        if (prev && sidebarWasOpenBeforeFullscreen !== null) {
+          sidebarOpen.value = sidebarWasOpenBeforeFullscreen;
+          sidebarWasOpenBeforeFullscreen = null;
+        }
         setControlsHidden(false);
         clearTimeout(controlsHideTimer);
       } else {
+        if (!prev) {
+          sidebarWasOpenBeforeFullscreen = sidebarOpen.value;
+          sidebarOpen.value = false;
+        }
         resetControlsTimer();
       }
     }
@@ -1246,7 +1312,33 @@ const app = createApp({
       return activeEpisodes.value.filter(e => e.vid_index >= start && e.vid_index <= end);
     });
 
-    // ================= 目录与数据获取 =================
+    const displayedGroupEpisodes = computed(() => (
+      episodeSortDesc.value ? [...currentGroupEpisodes.value].reverse() : currentGroupEpisodes.value
+    ));
+
+    function toggleEpisodeSort() {
+      episodeSortDesc.value = !episodeSortDesc.value;
+      keepPlayerFocus();
+    }
+
+    function syncEpisodeGroupAndScroll(targetIndex, { scroll = true } = {}) {
+      const group = episodeGroups.value.find(g => targetIndex >= g.start && targetIndex <= g.end);
+      if (group) currentGroup.value = group;
+      if (!scroll) return;
+      nextTick(() => {
+        const grid = episodeGridEl.value;
+        const activeBtn = grid?.querySelector?.(`.episode-btn[data-ep-index="${targetIndex}"]`);
+        activeBtn?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+      });
+    }
+
+    function locateCurrentEpisode() {
+      sidebarTab.value = 'episodes';
+      syncEpisodeGroupAndScroll(activeEpisodeIndex.value, { scroll: true });
+      keepPlayerFocus();
+    }
+
+    // ================= 目录、继续观看、快捷收藏与数据获取 =================
 
     function dedupeDramas(items, existing = []) {
       const seen = new Set(existing.map(item => String(item?.series_id || '')).filter(Boolean));
@@ -1260,6 +1352,103 @@ const app = createApp({
       return out;
     }
 
+    function getContinueProgressPercent(item) {
+      if (!item) return 10;
+      const total = Number(item.episode_count) || 0;
+      const ep = Number(item.episode_index || item.watched_index) || 0;
+      if (total > 0 && ep > 0) {
+        return Math.min(100, Math.max(4, Math.round((ep / total) * 100)));
+      }
+      const dur = Number(item.duration_sec) || 0;
+      const pos = Number(item.position_sec) || 0;
+      if (dur > 0 && pos >= 0) {
+        return Math.min(100, Math.max(4, Math.round((pos / dur) * 100)));
+      }
+      return 12;
+    }
+
+    async function loadContinueWatching() {
+      try {
+        const res = await fetch('/api/history');
+        if (!res?.ok) return;
+        const rows = await res.json();
+        if (!Array.isArray(rows)) return;
+        continueWatchingList.value = rows.slice(0, 5).map(item => ({
+          ...item,
+          watched_index: item.episode_index || item.watched_index || 1
+        }));
+      } catch (_) {}
+    }
+
+    function syncContinueWatchingInPlace(series, epIndex, posSec = 0, durSec = 0) {
+      if (!series?.series_id || !(epIndex > 0)) return;
+      const sid = String(series.series_id);
+      const entry = {
+        series_id: sid,
+        series_title: series.series_title || '',
+        cover: series.cover || '',
+        episode_index: epIndex,
+        watched_index: epIndex,
+        episode_count: Number(series.total || activeEpisodes.value.length) || 0,
+        position_sec: Number(posSec) || 0,
+        duration_sec: Number(durSec) || 0
+      };
+      const rest = continueWatchingList.value.filter(item => String(item?.series_id || '') !== sid);
+      continueWatchingList.value = [entry, ...rest].slice(0, 5);
+    }
+
+    async function loadFavoriteIds() {
+      try {
+        const res = await fetch('/api/favorites');
+        if (!res?.ok) return;
+        const rows = await res.json();
+        if (!Array.isArray(rows)) return;
+        favoriteIds.value = new Set(rows.map(item => String(item?.series_id || '')).filter(Boolean));
+      } catch (_) {}
+    }
+
+    function setFavoriteIdState(seriesId, fav) {
+      const sid = String(seriesId || '');
+      if (!sid) return;
+      const next = new Set(favoriteIds.value);
+      if (fav) next.add(sid);
+      else next.delete(sid);
+      favoriteIds.value = next;
+    }
+
+    function isDramaFavorited(seriesId) {
+      return favoriteIds.value.has(String(seriesId || ''));
+    }
+
+    async function toggleCardFavorite(drama, event) {
+      event?.stopPropagation?.();
+      const sid = String(drama?.series_id || '');
+      if (!sid) return;
+      try {
+        const response = await fetch('/api/favorites/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            series_id: sid,
+            series_title: drama.series_title || '',
+            cover: drama.cover || '',
+            episode_count: drama.episode_count || drama.total || 0,
+          }),
+        });
+        if (!response.ok) throw new Error('操作失败');
+        const res = await response.json();
+        const fav = Boolean(res?.is_favorite);
+        setFavoriteIdState(sid, fav);
+        if (String(activeSeries.value?.series_id || '') === sid) isFavorited.value = fav;
+        if (currentTab.value === 'favorites' && !fav) {
+          currentDramas.value = currentDramas.value.filter(item => String(item.series_id) !== sid);
+        }
+        notify(fav ? '已加入我的收藏' : '已取消收藏');
+      } catch (_) {
+        notify('收藏操作失败，请稍后重试');
+      }
+    }
+
     async function refreshRecommendWatchedBadges() {
       if (currentTab.value !== 'recommend' || currentDramas.value.length === 0) return;
       try {
@@ -1267,6 +1456,10 @@ const app = createApp({
         if (!res?.ok) return;
         const rows = await res.json();
         if (!Array.isArray(rows) || currentTab.value !== 'recommend') return;
+        continueWatchingList.value = rows.slice(0, 5).map(item => ({
+          ...item,
+          watched_index: item.episode_index || item.watched_index || 1
+        }));
         const map = new Map(rows.map(item => [String(item?.series_id || ''), Number(item?.episode_index) || 0]));
         currentDramas.value = currentDramas.value.map(item => {
           const watched = map.get(String(item?.series_id || ''));
@@ -1287,6 +1480,7 @@ const app = createApp({
         const response = await fetch(`/api/history/${encodeURIComponent(sid)}`, { method: 'DELETE' });
         if (!response.ok) throw new Error('删除失败');
         currentDramas.value = currentDramas.value.filter(item => item.series_id !== sid);
+        continueWatchingList.value = continueWatchingList.value.filter(item => String(item.series_id) !== String(sid));
         notify('已从本地观看历史移除');
       } catch (_) {
         notify('移除观看历史失败');
@@ -1306,6 +1500,7 @@ const app = createApp({
         const response = await fetch('/api/history', { method: 'DELETE' });
         if (!response.ok) throw new Error('清空失败');
         currentDramas.value = [];
+        continueWatchingList.value = [];
         notify('已清空本地观看历史');
       } catch (_) {
         notify('清空观看历史失败');
@@ -1329,6 +1524,7 @@ const app = createApp({
         });
         if (!response.ok) throw new Error('操作失败');
         currentDramas.value = currentDramas.value.filter(item => item.series_id !== sid);
+        setFavoriteIdState(sid, false);
         if (activeSeries.value?.series_id === sid) isFavorited.value = false;
         notify('已取消收藏');
       } catch (_) {
@@ -1343,7 +1539,9 @@ const app = createApp({
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       catalogAbortController = controller;
       loadingCatalog.value = true;
+      loadingMoreCatalog.value = false;
       catalogError.value = null;
+      catalogMoreError.value = '';
       loadingMoreRecommend.value = false;
       recommendMoreError.value = '';
       recommendCanFallbackAnonymous.value = false;
@@ -1368,6 +1566,11 @@ const app = createApp({
         if (Array.isArray(data)) {
           currentDramas.value = data.map(item => ({ ...item, watched_index: item.episode_index }));
           hasMore.value = false;
+          if (tab === 'history') {
+            continueWatchingList.value = currentDramas.value.slice(0, 5);
+          } else if (tab === 'favorites') {
+            favoriteIds.value = new Set(currentDramas.value.map(item => String(item?.series_id || '')).filter(Boolean));
+          }
         } else if (tab === 'recommend' && !submittedKeyword) {
           if (data.error || data.success === false) {
             recommendCanFallbackAnonymous.value = Boolean(data.can_fallback_anonymous);
@@ -1406,6 +1609,42 @@ const app = createApp({
       }
     }
 
+    async function loadMoreCatalog() {
+      const tab = currentTab.value;
+      if (tab === 'recommend') return loadMoreRecommend();
+      if (tab === 'history' || tab === 'favorites' || tab === 'actors') return;
+      if (loadingCatalog.value || loadingMoreCatalog.value || !hasMore.value) return;
+      const request = catalogRequest;
+      const prevPage = currentPage.value;
+      const nextPage = prevPage + 1;
+      currentPage.value = nextPage;
+      loadingMoreCatalog.value = true;
+      catalogMoreError.value = '';
+      try {
+        const url = submittedKeyword
+          ? `/api/search?keyword=${encodeURIComponent(submittedKeyword)}&page=${nextPage}`
+          : `/api/catalog?category=${tab}&page=${nextPage}`;
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`加载失败 (${response.status})`);
+        const data = await response.json();
+        if (request !== catalogRequest || currentTab.value !== tab) return;
+        if (data.error || data.success === false) {
+          throw new Error(data.error || '加载更多短剧失败，请重试');
+        }
+        const appended = dedupeDramas(data.results || [], currentDramas.value);
+        if (appended.length > 0) {
+          currentDramas.value = [...currentDramas.value, ...appended];
+        }
+        hasMore.value = Boolean(data.hasMore && (data.results || []).length > 0);
+      } catch (err) {
+        if (request !== catalogRequest || currentTab.value !== tab) return;
+        currentPage.value = prevPage;
+        catalogMoreError.value = err.message || '加载更多短剧失败，请重试';
+      } finally {
+        if (request === catalogRequest) loadingMoreCatalog.value = false;
+      }
+    }
+
     function refreshRecommend(nextMode) {
       if (nextMode === 'auto' || nextMode === 'anonymous') {
         recommendMode.value = nextMode;
@@ -1416,6 +1655,7 @@ const app = createApp({
         closeActorDetail();
         searchKeyword.value = '';
         submittedKeyword = '';
+        activeSearchQuery.value = '';
       }
       return loadCatalog();
     }
@@ -1496,15 +1736,36 @@ const app = createApp({
       if (!event.currentTarget.contains(event.relatedTarget)) showSearchHistory.value = false;
     }
 
+    function clearSearch() {
+      searchKeyword.value = '';
+      if (currentTab.value === 'search') {
+        exitSearch();
+      } else {
+        searchInputEl.value?.focus?.();
+      }
+    }
+
+    function exitSearch() {
+      searchKeyword.value = '';
+      submittedKeyword = '';
+      activeSearchQuery.value = '';
+      showSearchHistory.value = false;
+      switchTab(previousTab && previousTab !== 'search' ? previousTab : 'recommend');
+    }
+
     async function handleSearch() {
       if (!searchKeyword.value.trim()) return;
+      if (currentTab.value !== 'search') previousTab = currentTab.value;
       submittedKeyword = searchKeyword.value.trim();
+      activeSearchQuery.value = submittedKeyword;
       showSearchHistory.value = false;
       updateSearchHistory('add', submittedKeyword);
       currentTab.value = 'search';
       currentPage.value = 1;
       catalogError.value = null;
+      catalogMoreError.value = '';
       leaveTheater();
+      scrollToTop({ instant: true });
       return loadCatalog();
     }
 
@@ -1514,19 +1775,26 @@ const app = createApp({
     }
 
     function switchTab(tab) {
+      if (tab !== 'search') previousTab = tab;
       currentTab.value = tab;
       catalogError.value = null;
+      catalogMoreError.value = '';
       leaveTheater();
       closeActorDetail();
       searchKeyword.value = '';
       submittedKeyword = '';
+      activeSearchQuery.value = '';
+      scrollToTop({ instant: true });
       if (tab === 'actors') {
         actorPage.value = 1;
+        actorError.value = '';
+        actorMoreError.value = '';
         loadActorRankings();
       } else {
         // 切出剧星榜时立即使进行中的榜单请求失效，避免晚到数据污染
         actorRankingRequestId++;
         loadingActors.value = false;
+        loadingMoreActors.value = false;
         if (tab === 'recommend') {
           recommendMode.value = 'auto';
           recommendCursor.value = '';
@@ -1542,10 +1810,27 @@ const app = createApp({
     function changePage(delta) {
       currentPage.value = Math.max(1, currentPage.value + delta);
       loadCatalog();
+      scrollToTop();
     }
 
     function goHome() {
       switchTab('recommend');
+    }
+
+    function onMainScroll() {
+      const top = mainScrollEl.value?.scrollTop || 0;
+      const threshold = Math.max(760, (typeof window !== 'undefined' ? window.innerHeight || 720 : 720) * 1.5);
+      showBackToTop.value = top > threshold;
+    }
+
+    function scrollToTop({ instant = false } = {}) {
+      showBackToTop.value = false;
+      if (mainScrollEl.value && typeof mainScrollEl.value.scrollTo === 'function') {
+        mainScrollEl.value.scrollTo({ top: 0, behavior: instant ? 'auto' : 'smooth' });
+      } else if (mainScrollEl.value) {
+        mainScrollEl.value.scrollTop = 0;
+      }
+      window.scrollTo?.({ top: 0, behavior: instant ? 'auto' : 'smooth' });
     }
 
     // ================= 剧星榜（演员排行榜）逻辑 =================
@@ -1555,6 +1840,9 @@ const app = createApp({
       const targetPage = actorPage.value;
       const targetGender = actorGender.value;
       loadingActors.value = true;
+      loadingMoreActors.value = false;
+      actorError.value = '';
+      actorMoreError.value = '';
       try {
         const query = targetGender && targetGender !== 'all'
           ? `/api/actors/ranking?page=${targetPage}&limit=20&gender=${targetGender}`
@@ -1585,6 +1873,7 @@ const app = createApp({
           await loadActorRankings();
           return;
         }
+        actorError.value = err.message || '剧星榜加载失败，请重试';
         actors.value = [];
         actorHasMore.value = false;
       } finally {
@@ -1594,17 +1883,60 @@ const app = createApp({
       }
     }
 
+    async function loadMoreActors() {
+      if (currentTab.value !== 'actors' || loadingActors.value || loadingMoreActors.value || !actorHasMore.value) {
+        return;
+      }
+      const requestId = actorRankingRequestId;
+      const targetGender = actorGender.value;
+      const prevPage = actorPage.value;
+      const nextPage = prevPage + 1;
+      actorPage.value = nextPage;
+      loadingMoreActors.value = true;
+      actorMoreError.value = '';
+      try {
+        const query = targetGender && targetGender !== 'all'
+          ? `/api/actors/ranking?page=${nextPage}&limit=20&gender=${targetGender}`
+          : `/api/actors/ranking?page=${nextPage}`;
+        const response = await fetch(query);
+        const data = await response.json();
+        if (requestId !== actorRankingRequestId || currentTab.value !== 'actors' || actorGender.value !== targetGender) {
+          return;
+        }
+        if (!response.ok || !data.success || !Array.isArray(data.actors)) {
+          throw new Error(data.error || `加载更多演员失败 (${response.status})`);
+        }
+        const seen = new Set(actors.value.map(a => String(a.actor_id)));
+        const appended = data.actors.filter(a => a && a.actor_id && !seen.has(String(a.actor_id)));
+        if (appended.length > 0) {
+          actors.value = [...actors.value, ...appended];
+        }
+        actorHasMore.value = Boolean(data.has_more && data.actors.length > 0);
+      } catch (err) {
+        if (requestId !== actorRankingRequestId || currentTab.value !== 'actors' || actorGender.value !== targetGender) {
+          return;
+        }
+        actorPage.value = prevPage;
+        actorMoreError.value = err.message || '加载更多演员失败，请重试';
+      } finally {
+        if (requestId === actorRankingRequestId) {
+          loadingMoreActors.value = false;
+        }
+      }
+    }
+
     function switchActorGender(gender) {
       if (actorGender.value === gender) return;
       actorGender.value = gender;
       actorPage.value = 1;
+      scrollToTop({ instant: true });
       loadActorRankings();
     }
 
     function changeActorPage(delta) {
       actorPage.value = Math.max(1, actorPage.value + delta);
       loadActorRankings();
-      window.scrollTo?.({ top: 0, behavior: 'smooth' });
+      scrollToTop();
     }
 
     let lastFocusedBeforeActorModal = null;
@@ -1771,15 +2103,15 @@ const app = createApp({
       lastFocusedBeforeActorModal = null;
     }
 
-    function onActorModalKeydown(e) {
+    function onModalTabTrap(e, selector, onClose) {
       if (e.key === 'Escape') {
         e.stopPropagation();
         e.preventDefault();
-        closeActorDetail();
+        onClose?.();
         return;
       }
       if (e.key === 'Tab' && typeof document?.querySelector === 'function') {
-        const modal = document.querySelector('.actor-modal');
+        const modal = document.querySelector(selector);
         if (!modal) return;
         const focusables = Array.from(modal.querySelectorAll(
           'button:not([disabled]), [tabindex]:not([tabindex="-1"]), a[href], input:not([disabled])'
@@ -1801,33 +2133,26 @@ const app = createApp({
       }
     }
 
-    let lastFocusedBeforeDramaModal = null;
+    function onActorModalKeydown(e) {
+      onModalTabTrap(e, '.actor-modal', closeActorDetail);
+    }
 
     function openDramaDetail() {
       if (!activeSeries.value) return;
-      if (typeof document !== 'undefined') {
-        lastFocusedBeforeDramaModal = document.activeElement;
-      }
-      showDramaDetailModal.value = true;
-      if (typeof nextTick === 'function') {
-        nextTick(() => {
-          const closeBtn = document?.querySelector?.('.drama-modal .modal-close-btn');
-          closeBtn?.focus?.();
-        });
-      }
+      sidebarOpen.value = true;
+      sidebarTab.value = 'detail';
+      showDramaDetailModal.value = false;
     }
 
     function closeDramaDetail() {
       showDramaDetailModal.value = false;
-      if (lastFocusedBeforeDramaModal && typeof lastFocusedBeforeDramaModal.focus === 'function') {
-        try { lastFocusedBeforeDramaModal.focus(); } catch (_) {}
+      if (sidebarTab.value === 'detail') {
+        sidebarTab.value = 'episodes';
       }
-      lastFocusedBeforeDramaModal = null;
     }
 
     function openActorFromDrama(actor) {
       if (!actor || !actor.actor_id) return;
-      closeDramaDetail();
       openActorDetail({
         actor_id: actor.actor_id,
         name: actor.name,
@@ -1837,33 +2162,7 @@ const app = createApp({
     }
 
     function onDramaModalKeydown(e) {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        e.preventDefault();
-        closeDramaDetail();
-        return;
-      }
-      if (e.key === 'Tab' && typeof document?.querySelector === 'function') {
-        const modal = document.querySelector('.drama-modal');
-        if (!modal) return;
-        const focusables = Array.from(modal.querySelectorAll(
-          'button:not([disabled]), [tabindex]:not([tabindex="-1"]), a[href], input:not([disabled])'
-        )).filter(el => el.offsetParent !== null);
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (e.shiftKey) {
-          if (document.activeElement === first || !modal.contains(document.activeElement)) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else {
-          if (document.activeElement === last || !modal.contains(document.activeElement)) {
-            e.preventDefault();
-            first.focus();
-          }
-        }
-      }
+      onModalTabTrap(e, '.drama-modal', closeDramaDetail);
     }
 
     function switchToRelatedActor(rel) {
@@ -2115,11 +2414,7 @@ const app = createApp({
     }
 
     function onSeasonsModalKeydown(e) {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        e.preventDefault();
-        closeSeasonsModal();
-      }
+      onModalTabTrap(e, '.seasons-modal', closeSeasonsModal);
     }
 
     function searchSeriesGlobally(keyword) {
@@ -2131,7 +2426,6 @@ const app = createApp({
     }
 
     function openSeasonsModalFromDetail() {
-      closeDramaDetail();
       openSeasonsModal();
     }
 
@@ -2181,6 +2475,8 @@ const app = createApp({
       videoResolution.value = { width: 0, height: 0 };
       setControlsHidden(false);
       clearTimeout(controlsHideTimer);
+      showDanmakuSettings.value = false;
+      showSpeedMenu.value = false;
       showDramaDetailModal.value = false;
       showSeasonsModal.value = false;
       sidebarTab.value = 'episodes';
@@ -2190,6 +2486,10 @@ const app = createApp({
 
     async function openTheater(drama, options = {}) {
       const request = ++theaterRequest;
+      // 仅在从列表态首次进入剧场前记录滚动位置，避免在剧场内换季时被覆盖成 0
+      if (viewMode.value === 'catalog') {
+        catalogScrollTop = mainScrollEl.value?.scrollTop ?? (typeof window !== 'undefined' ? window.scrollY || 0 : 0);
+      }
       videoErrorMessage.value = '';
       isBuffering.value = true;
       reportClientLog('INFO', `打开短剧剧场: 《${drama.series_title || ''}》(seriesId=${drama.series_id})`);
@@ -2203,7 +2503,6 @@ const app = createApp({
         if (!options.skipSave) saveProgressNow();
         if (videoEl.value) videoEl.value.pause();
         resetPlayback();
-        catalogScrollTop = window.scrollY || 0;
         if (!detail.intro && drama?.description) {
           detail.intro = drama.description;
         }
@@ -2216,6 +2515,7 @@ const app = createApp({
         watchedMap.value.set(detail.series_id, new Set(watched.filter(index => Number.isInteger(index) && index > 0)));
         activeEpisodes.value = detail.episodes;
         isFavorited.value = !!detail.is_favorite;
+        setFavoriteIdState(detail.series_id, isFavorited.value);
 
         // 计算初始选集分组
         const groups = episodeGroups.value;
@@ -2243,14 +2543,13 @@ const app = createApp({
         }
         activeEpisodeIndex.value = targetIndex;
         loadDanmaku();
-        // 定位所属分组
-        const matchedGroup = groups.find(g => targetIndex >= g.start && targetIndex <= g.end);
-        if (matchedGroup) currentGroup.value = matchedGroup;
+        syncEpisodeGroupAndScroll(targetIndex, { scroll: false });
 
         pendingResumeSec = resumeSec;
         viewMode.value = 'theater';
 
         await nextTick();
+        syncEpisodeGroupAndScroll(targetIndex, { scroll: true });
         keepPlayerFocus();
         if (videoEl.value) {
           videoEl.value.play().catch(e => {
@@ -2267,42 +2566,65 @@ const app = createApp({
     }
 
     function closeTheater() {
-      const watchedSeriesId = activeSeries.value?.series_id ? String(activeSeries.value.series_id) : '';
+      const watchedSeries = activeSeries.value;
+      const watchedSeriesId = watchedSeries?.series_id ? String(watchedSeries.series_id) : '';
       const watchedEp = Number(activeEpisodeIndex.value) || 0;
+      const watchedPos = Number(currentTime.value) || 0;
+      const watchedDur = Number(duration.value) || 0;
+      if (typeof document !== 'undefined' && document.fullscreenElement) {
+        document.exitFullscreen?.().catch(() => {});
+      }
       leaveTheater();
+      if (watchedSeries && watchedEp > 0) {
+        syncContinueWatchingInPlace(watchedSeries, watchedEp, watchedPos, watchedDur);
+      }
       if (['history', 'favorites'].includes(currentTab.value)) {
         loadCatalog();
-      } else if (currentTab.value === 'recommend' && watchedSeriesId && watchedEp > 0) {
-        // 退出播放返回推荐页时保持列表顺序与滚动位置不变，仅原地更新刚看过剧集的进度角标。
+      } else if (watchedSeriesId && watchedEp > 0 && currentDramas.value.length > 0) {
+        // 退出播放返回列表页时保持顺序与滚动位置不变，原地更新刚看过剧集的进度角标。
         currentDramas.value = currentDramas.value.map(item => (
           String(item?.series_id || '') === watchedSeriesId
             ? { ...item, watched_index: watchedEp }
             : item
         ));
       }
-      nextTick(() => window.scrollTo?.(0, catalogScrollTop));
+      nextTick(() => {
+        if (mainScrollEl.value) {
+          mainScrollEl.value.scrollTop = catalogScrollTop;
+          onMainScroll();
+        }
+        window.scrollTo?.(0, catalogScrollTop);
+      });
     }
 
-    function switchEpisode(ep) {
+    function switchEpisode(ep, options = {}) {
       if (activeEpisodeIndex.value === ep.vid_index) return;
+      const shouldAutoPlay = options.autoPlay !== false;
+      const prevIndex = activeEpisodeIndex.value;
       saveProgressNow();
       resetPlayback();
       videoErrorMessage.value = '';
       streamRefreshTick.value = 0;
-      isBuffering.value = true;
+      isBuffering.value = shouldAutoPlay;
       activeEpisodeIndex.value = ep.vid_index;
+      syncEpisodeGroupAndScroll(ep.vid_index, { scroll: true });
       loadDanmaku();
       currentTime.value = 0;
-
-
+      if (options.showOsd) {
+        showOSD(`第 ${ep.vid_index} 集`, ep.vid_index >= prevIndex ? 'next' : 'prev');
+      }
 
       nextTick(() => {
         if (videoEl.value) {
           videoEl.value.currentTime = 0;
-          videoEl.value.play().catch(e => {
-            console.log('播放被策略拦截，等待用户交互:', e.message);
-            isBuffering.value = false;
-          });
+          if (shouldAutoPlay) {
+            videoEl.value.play().catch(e => {
+              console.log('播放被策略拦截，等待用户交互:', e.message);
+              isBuffering.value = false;
+            });
+          } else {
+            videoEl.value.pause?.();
+          }
         }
         keepPlayerFocus();
       });
@@ -2312,10 +2634,7 @@ const app = createApp({
       if (activeEpisodeIndex.value <= 1) return;
       const prev = activeEpisodes.value.find(e => e.vid_index === activeEpisodeIndex.value - 1);
       if (prev) {
-        // 同步分组
-        const group = episodeGroups.value.find(g => prev.vid_index >= g.start && prev.vid_index <= g.end);
-        if (group) currentGroup.value = group;
-        switchEpisode(prev);
+        switchEpisode(prev, { showOsd: true });
       }
     }
 
@@ -2323,10 +2642,7 @@ const app = createApp({
       if (activeEpisodeIndex.value >= activeEpisodes.value.length) return;
       const next = activeEpisodes.value.find(e => e.vid_index === activeEpisodeIndex.value + 1);
       if (next) {
-        // 同步分组
-        const group = episodeGroups.value.find(g => next.vid_index >= g.start && next.vid_index <= g.end);
-        if (group) currentGroup.value = group;
-        switchEpisode(next);
+        switchEpisode(next, { showOsd: true });
       }
     }
 
@@ -2346,6 +2662,7 @@ const app = createApp({
       const clickX = e.clientX - rect.left;
       const targetPercent = Math.max(0, Math.min(1, clickX / rect.width));
       videoEl.value.currentTime = targetPercent * duration.value;
+      danmakuEngine?.seek?.();
       keepPlayerFocus();
     }
 
@@ -2372,6 +2689,7 @@ const app = createApp({
       isMuted.value = !isMuted.value;
       savePreferences({ isMuted: isMuted.value });
       videoEl.value.muted = isMuted.value;
+      showOSD(isMuted.value ? '静音' : '开启声音', isMuted.value ? 'volume-mute' : 'volume');
       keepPlayerFocus();
     }
 
@@ -2380,6 +2698,7 @@ const app = createApp({
     function toggleFitMode() {
       fitMode.value = fitMode.value === 'contain' ? 'cover' : 'contain';
       savePreferences({ fitMode: fitMode.value });
+      showOSD(fitMode.value === 'contain' ? '适应画面' : '铺满画面', fitMode.value === 'contain' ? 'fit-contain' : 'fit-cover');
       keepPlayerFocus();
     }
 
@@ -2401,7 +2720,12 @@ const app = createApp({
     function toggleFullscreen() {
       if (!videoEl.value) return;
       if (!document.fullscreenElement) {
-        const target = videoEl.value.closest?.('.player-container') || videoEl.value;
+        // 全屏以整个应用容器为目标，使侧栏抽屉、Toast 与演员弹窗在全屏下均正常可见
+        const target =
+          document.getElementById?.('app') ||
+          videoEl.value.closest?.('.theater-view') ||
+          videoEl.value.closest?.('.player-container') ||
+          videoEl.value;
         target.requestFullscreen().catch(err => {
           notify('全屏模式调用失败: ' + err.message);
         });
@@ -2520,13 +2844,13 @@ const app = createApp({
       miniOpacity.value = MINI_OPACITIES[(index + 1 + MINI_OPACITIES.length) % MINI_OPACITIES.length];
       writeLocalPreference('hongguo.mini.opacity', miniOpacity.value);
       window.hongguoDesktop?.setMiniOpacity?.(miniOpacity.value);
-      showOSD(`不透明度 ${Math.round(miniOpacity.value * 100)}%`);
+      showOSD(`不透明度 ${Math.round(miniOpacity.value * 100)}%`, 'contrast');
     }
 
     function toggleMiniPin() {
       miniPinned.value = !miniPinned.value;
       window.hongguoDesktop?.setMiniAlwaysOnTop?.(miniPinned.value);
-      showOSD(miniPinned.value ? '小窗已置顶' : '已取消置顶');
+      showOSD(miniPinned.value ? '小窗已置顶' : '已取消置顶', 'pin');
     }
 
     function cycleMiniSpeed() {
@@ -2535,7 +2859,7 @@ const app = createApp({
       playbackRate.value = next;
       savePreferences({ playbackRate: next });
       if (videoEl.value) videoEl.value.playbackRate = Number(next);
-      showOSD(`${next}x 倍速`);
+      showOSD(`${next}x 倍速`, 'speed');
     }
 
     function toggleMiniDanmaku() {
@@ -2550,6 +2874,7 @@ const app = createApp({
         danmakuKey = '';
         danmakuItems.value = [];
       }
+      showOSD(danmakuEnabled.value ? '弹幕已开启' : '弹幕已关闭', 'danmaku');
     }
 
     function handleMiniVideoClick() {
@@ -2560,7 +2885,7 @@ const app = createApp({
       const video = videoEl.value;
       if (!video || !video.videoWidth || !video.videoHeight) return;
       window.hongguoDesktop?.fitMiniToVideo?.(video.videoWidth, video.videoHeight, true);
-      showOSD('窗口已贴合画面比例');
+      showOSD('窗口已贴合画面比例', 'minimize');
     }
 
     function handleMiniPlayRequest(payload) {
@@ -2634,6 +2959,7 @@ const app = createApp({
         }).then(r => r.json());
         if (res.error) throw new Error(res.error);
         isFavorited.value = !!res.is_favorite;
+        setFavoriteIdState(activeSeries.value.series_id, isFavorited.value);
       } catch (err) {
         console.error('收藏切换失败:', err);
         notify('收藏保存失败，请稍后重试');
@@ -2650,7 +2976,7 @@ const app = createApp({
         videoEl.value?.pause?.();
         if (Date.now() - miniActiveToastAt > 5000) {
           miniActiveToastAt = Date.now();
-          notify('小窗正在播放，请在小窗中点击 ⤢ 返回主窗口');
+          notify('小窗正在播放，请在小窗中点击返回主窗口按钮继续播放');
         }
         return;
       }
@@ -2777,8 +3103,11 @@ const app = createApp({
       isMuted.value = next === 0;
       videoEl.value.volume = next;
       videoEl.value.muted = isMuted.value;
-      savePreferences({ volume: next, isMuted: isMuted.value });
-      showOSD(isMuted.value ? '静音' : `音量 ${Math.round(next * 100)}%`);
+      clearTimeout(miniWheelSaveTimer);
+      miniWheelSaveTimer = setTimeout(() => {
+        savePreferences({ volume: next, isMuted: isMuted.value });
+      }, 300);
+      showOSD(isMuted.value ? '静音' : `音量 ${Math.round(next * 100)}%`, isMuted.value ? 'volume-mute' : 'volume');
     }
 
     function onEnded(event) {
@@ -2972,12 +3301,36 @@ const app = createApp({
       return false;
     }
 
+    function isAnyModalOpen() {
+      return Boolean(
+        showDramaDetailModal.value ||
+        showSeasonsModal.value ||
+        activeActor.value ||
+        showShortcutsModal.value ||
+        showAboutModal.value ||
+        showUpdateModal.value ||
+        showAccountModal.value
+      );
+    }
+
     function handleKeyDown(e) {
       if (isTextEditingTarget(e.target)) return;
       if (e.target?.tagName === 'SELECT') return;
 
-      if ((e.code === 'Escape' || e.key === 'Escape') && showSpeedMenu.value) { showSpeedMenu.value = false; e.preventDefault(); return; }
-      if (e.code === 'Escape' || e.key === 'Escape') {
+      const isEscape = e.code === 'Escape' || e.key === 'Escape';
+      if (isEscape) {
+        if (showDanmakuSettings.value) {
+          e.preventDefault();
+          showDanmakuSettings.value = false;
+          resetControlsTimer();
+          return;
+        }
+        if (showSpeedMenu.value) {
+          e.preventDefault();
+          showSpeedMenu.value = false;
+          resetControlsTimer();
+          return;
+        }
         if (showAppMenu.value) {
           e.preventDefault();
           closeAppMenu();
@@ -3020,29 +3373,18 @@ const app = createApp({
         }
       }
 
-      function hasAnyModalOpen() {
-        return Boolean(
-          showDramaDetailModal.value ||
-          showSeasonsModal.value ||
-          activeActor.value ||
-          showShortcutsModal.value ||
-          showAboutModal.value ||
-          showUpdateModal.value ||
-          showAccountModal.value
-        );
-      }
-
       if (viewMode.value === 'theater') {
-        if (hasAnyModalOpen()) return;
+        if (isAnyModalOpen()) return;
         // 避免拦截 Cmd/Ctrl/Alt 系统或浏览器组合键（如 Cmd+M/F/P/J）
         if (e.ctrlKey || e.metaKey || e.altKey) return;
         resetControlsTimer();
-        const isSpace = e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar' || e.key?.toLowerCase() === 'k';
+        const keyLower = e.key?.toLowerCase?.() || '';
+        const isSpace = e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar' || keyLower === 'k';
         if (isSpace) {
           e.preventDefault();
           e.target?.blur?.();
           togglePlay();
-          showOSD(videoEl.value?.paused ? '已暂停' : '继续播放');
+          showOSD(videoEl.value?.paused ? '已暂停' : '继续播放', videoEl.value?.paused ? 'pause' : 'play');
         } else if (e.code === 'ArrowUp' || e.code === 'PageUp' || e.key === 'ArrowUp' || e.key === 'PageUp') {
           e.preventDefault();
           e.target?.blur?.();
@@ -3053,35 +3395,58 @@ const app = createApp({
           playNextEpisode();
         } else if (e.code === 'ArrowLeft' || e.key === 'ArrowLeft') {
           e.preventDefault();
-          if (videoEl.value) videoEl.value.currentTime = Math.max(0, videoEl.value.currentTime - 5);
-          showOSD('快退 5 秒');
+          if (videoEl.value) {
+            videoEl.value.currentTime = Math.max(0, videoEl.value.currentTime - 5);
+            danmakuEngine?.seek?.();
+          }
+          showOSD('快退 5 秒', 'rewind');
         } else if (e.code === 'ArrowRight' || e.key === 'ArrowRight') {
           e.preventDefault();
-          if (videoEl.value) videoEl.value.currentTime = Math.min(duration.value, videoEl.value.currentTime + 5);
-          showOSD('快进 5 秒');
-        } else if (e.key?.toLowerCase() === 'm') {
+          if (videoEl.value) {
+            videoEl.value.currentTime = Math.min(duration.value, videoEl.value.currentTime + 5);
+            danmakuEngine?.seek?.();
+          }
+          showOSD('快进 5 秒', 'forward');
+        } else if (keyLower === 'm') {
           e.preventDefault();
           toggleMute();
-          showOSD(isMuted.value ? '静音' : '开启声音');
-        } else if (e.key?.toLowerCase() === 'j') {
+        } else if (keyLower === 'd') {
+          e.preventDefault();
+          e.target?.blur?.();
+          toggleDanmaku();
+          showOSD(danmakuEnabled.value ? '弹幕已开启' : '弹幕已关闭', 'danmaku');
+        } else if (e.key === '[' || e.code === 'BracketLeft') {
+          e.preventDefault();
+          e.target?.blur?.();
+          stepPlaybackSpeed(-1);
+        } else if (e.key === ']' || e.code === 'BracketRight') {
+          e.preventDefault();
+          e.target?.blur?.();
+          stepPlaybackSpeed(1);
+        } else if (keyLower === 'c') {
+          e.preventDefault();
+          e.target?.blur?.();
+          toggleFitMode();
+        } else if (keyLower === 'j') {
           e.preventDefault();
           e.target?.blur?.();
           sidebarOpen.value = !sidebarOpen.value;
-          showOSD(sidebarOpen.value ? '显示选集侧栏' : '隐藏选集侧栏');
-        } else if (e.key?.toLowerCase() === 'f') {
+          if (isFullscreen.value && sidebarOpen.value) clearControlsTimer();
+          showOSD(sidebarOpen.value ? '显示选集侧栏' : '隐藏选集侧栏', sidebarOpen.value ? 'panel-right-open' : 'panel-right-close');
+        } else if (keyLower === 'f') {
           e.preventDefault();
           e.target?.blur?.();
           toggleFullscreen();
-        } else if (e.key?.toLowerCase() === 'p') {
+        } else if (keyLower === 'p') {
           e.preventDefault();
           e.target?.blur?.();
           if (isMiniMode) returnToMainWindow();
           else openMiniPlayer();
-        } else if (e.key?.toLowerCase() === 'h' && isMiniMode) {
+        } else if (keyLower === 'h' && isMiniMode) {
           e.preventDefault();
           e.target?.blur?.();
           hideMiniPlayer();
-        } else if (e.code === 'Escape' || e.key === 'Escape') {
+        } else if (isEscape) {
           if (document.fullscreenElement) { document.exitFullscreen().catch(console.error); return; }
           if (Date.now() - fullscreenExitAt < 300) return;
           if (isMiniMode) closeMiniPlayer();
@@ -3090,20 +3455,11 @@ const app = createApp({
       }
     }
 
-    function isAnyModalOpen() {
-      return Boolean(
-        showDramaDetailModal.value ||
-        showSeasonsModal.value ||
-        activeActor.value ||
-        showShortcutsModal.value ||
-        showAboutModal.value ||
-        showUpdateModal.value ||
-        showAccountModal.value
-      );
-    }
-
     function handleGlobalPointerDown(e) {
-      if (showDanmakuSettings.value && !e.target?.closest?.('.danmaku-control')) showDanmakuSettings.value = false;
+      if (showDanmakuSettings.value && !e.target?.closest?.('.danmaku-control')) {
+        showDanmakuSettings.value = false;
+        resetControlsTimer();
+      }
       if (viewMode.value !== 'theater' || isAnyModalOpen()) return;
       if (isTextEditingTarget(e.target) || e.target?.closest?.('.search-box')) return;
       const btn = e.target?.closest?.('button');
@@ -3123,7 +3479,10 @@ const app = createApp({
     }
 
     function handleGlobalClick(e) {
-      if (showSpeedMenu.value && !e.target?.closest?.('.speed-selector')) showSpeedMenu.value = false;
+      if (showSpeedMenu.value && !e.target?.closest?.('.speed-selector')) {
+        showSpeedMenu.value = false;
+        resetControlsTimer();
+      }
       if (showAppMenu.value && !e.target?.closest?.('.header-menu-container')) {
         showAppMenu.value = false;
       }
@@ -3135,6 +3494,39 @@ const app = createApp({
       }
       keepPlayerFocus();
     }
+
+    // 触底自动续载观察器（兼容剧星榜、推荐流、榜单、频道与搜索）
+    let infiniteObserver = null;
+    function teardownInfiniteObserver() {
+      infiniteObserver?.disconnect?.();
+      infiniteObserver = null;
+    }
+    function setupInfiniteObserver() {
+      teardownInfiniteObserver();
+      if (isMiniMode || viewMode.value !== 'catalog' || typeof IntersectionObserver === 'undefined') return;
+      const sentinel = loadMoreSentinel.value;
+      if (!sentinel) return;
+      infiniteObserver = new IntersectionObserver(entries => {
+        if (!entries.some(entry => entry.isIntersecting)) return;
+        if (viewMode.value !== 'catalog') return;
+        const tab = currentTab.value;
+        if (tab === 'actors') {
+          if (actorHasMore.value && !loadingActors.value && !loadingMoreActors.value && !actorMoreError.value) {
+            loadMoreActors();
+          }
+        } else if (tab === 'recommend') {
+          if (hasMore.value && !loadingCatalog.value && !loadingMoreRecommend.value && !recommendMoreError.value) {
+            loadMoreRecommend();
+          }
+        } else if (tab !== 'history' && tab !== 'favorites') {
+          if (hasMore.value && !loadingCatalog.value && !loadingMoreCatalog.value && !catalogMoreError.value) {
+            loadMoreCatalog();
+          }
+        }
+      }, { root: mainScrollEl.value || null, rootMargin: '320px 0px' });
+      infiniteObserver.observe(sentinel);
+    }
+    watch([loadMoreSentinel, mainScrollEl, viewMode, currentTab], setupInfiniteObserver, { flush: 'post' });
 
     const onPageHide = () => saveProgressNow({ immediate: true });
     const onMiniPageHide = () => {
@@ -3157,7 +3549,10 @@ const app = createApp({
         initMiniPlayer().catch(err => notify('小窗初始化失败: ' + err.message));
       } else {
         loadSearchHistory();
+        loadContinueWatching();
+        loadFavoriteIds();
         loadCatalog();
+        nextTick(setupInfiniteObserver);
       }
       window.addEventListener('keydown', handleKeyDown);
       window.addEventListener('click', handleGlobalClick);
@@ -3191,7 +3586,7 @@ const app = createApp({
               const ep = activeEpisodes.value.find(e => e.vid_index === targetEp);
               if (ep && ep.vid_index !== activeEpisodeIndex.value) {
                 pendingResumeSec = targetPos;
-                switchEpisode(ep);
+                switchEpisode(ep, { autoPlay: shouldResume });
               } else if (videoEl.value) {
                 if (targetPos >= 0) {
                   try { videoEl.value.currentTime = targetPos; } catch (_) {}
@@ -3243,6 +3638,7 @@ const app = createApp({
 
     onUnmounted(() => {
       stopQrPolling();
+      teardownInfiniteObserver();
       catalogAbortController?.abort();
       danmakuAbortController?.abort();
       bytevc2Session?.stop();
@@ -3258,6 +3654,7 @@ const app = createApp({
       document.removeEventListener?.('fullscreenchange', fullscreenChanged);
       clearTimeout(toastTimer); clearTimeout(osdTimer);
       clearTimeout(titleCopiedTimer); clearTimeout(videoClickTimer); clearTimeout(confirmClearHistoryTimer);
+      clearTimeout(miniWheelSaveTimer);
       setControlsHidden(false);
       clearTimeout(controlsHideTimer);
       if (navigator.mediaSession) for (const name of ['play', 'pause', 'previoustrack', 'nexttrack']) {
@@ -3267,8 +3664,17 @@ const app = createApp({
     });
 
     return {
+      isWindows,
+      sidebarCollapsed, toggleNavSidebar, currentTabTitle,
+      searchInputEl, mainScrollEl, loadMoreSentinel, episodeGridEl,
+      showBackToTop, onMainScroll, scrollToTop,
+      continueWatchingList, loadContinueWatching, getContinueProgressPercent,
+      favoriteIds, loadFavoriteIds, isDramaFavorited, toggleCardFavorite,
+      loadingMoreCatalog, catalogMoreError, loadMoreCatalog,
+      activeSearchQuery, clearSearch, exitSearch,
       savePreferences, danmakuEnabled, showDanmakuSettings, danmakuRows, danmakuOpacity, danmakuSpeed, danmakuLikesPriority, toggleLikesPriority, prioritizeDanmakuItems, estimateDanmakuWidth, calculateRequiredGap, danmakuStatus, danmakuLayer, danmakuColor, toggleDanmaku, loadDanmaku,
-      toastText, osdMessage, sidebarOpen, isScrubbing, previewTime, previewPercent, showPreview,
+      toastText, osdMessage, osdIcon, sidebarOpen, episodeSortDesc, toggleEpisodeSort, locateCurrentEpisode, displayedGroupEpisodes,
+      isScrubbing, previewTime, previewPercent, previewTooltipLeft, showPreview,
       isFullscreen, isControlsHidden, resetControlsTimer, clearControlsTimer, setControlsHidden, handleWindowMouseMove,
       isMiniMode, miniPinned, miniProtection, miniOpacity, bossKeyHint,
       openMiniPlayer, closeMiniPlayer, hideMiniPlayer, returnToMainWindow, handleMiniWheel,
@@ -3296,9 +3702,10 @@ const app = createApp({
       duration,
       bufferedPercent,
       playedPercent,
-      playbackRate, showSpeedMenu, selectSpeed,
+      playbackRate, showSpeedMenu, selectSpeed, stepPlaybackSpeed,
       volume,
       isMuted,
+      volumeIconId,
       videoResolution, resolutionText, resolutionTitle, hevcSupported,
       currentGroup,
       currentStreamUrl,
@@ -3351,6 +3758,10 @@ const app = createApp({
       actorHasMore,
       actorRankDate,
       loadingActors,
+      loadingMoreActors,
+      actorError,
+      actorMoreError,
+      loadMoreActors,
       activeActor,
       activeActorDetail,
       actorWorks,
@@ -3372,6 +3783,7 @@ const app = createApp({
       getRankChangeClass,
       onAvatarError,
       catalogError,
+      onModalTabTrap,
       onActorModalKeydown,
       showDramaDetailModal,
       openDramaDetail,

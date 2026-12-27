@@ -217,7 +217,7 @@ async function buildWindow() {
     minWidth: 960,
     minHeight: 640,
     title: '红果开源播放器',
-    backgroundColor: '#0f1015',
+    backgroundColor: '#0a0c10',
     autoHideMenuBar: !isMac, // Windows 下默认隐藏传统菜单栏，保持纯粹现代深色观影质感 (按 Alt 唤出)
     webPreferences: {
       nodeIntegration: false,
@@ -240,7 +240,7 @@ async function buildWindow() {
       : path.join(__dirname, '../client/assets/app-icon.png');
     if (process.platform === 'win32') {
       windowOptions.titleBarStyle = 'hidden';
-      windowOptions.titleBarOverlay = { color: '#14171f', symbolColor: '#ffffff', height: 60 };
+      windowOptions.titleBarOverlay = { color: '#12151c', symbolColor: '#f3f5f8', height: 60 };
     }
   }
 

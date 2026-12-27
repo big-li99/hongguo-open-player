@@ -764,10 +764,10 @@ test('index.html layout places favorite button to the left of sidebar-toggle-btn
   assert.ok(html.includes("sidebarOpen ? '隐藏侧边栏' : '显示侧边栏'"));
 });
 
-test('drama detail modal state opens on openDramaDetail and closes on Escape/closeDramaDetail', () => {
+test('openDramaDetail opens the sidebar detail tab and closeDramaDetail returns to episodes', () => {
   const state = client(async () => response([]));
   state.mountForTest();
-  assert.equal(state.showDramaDetailModal.value, false);
+  assert.equal(state.sidebarTab.value, 'episodes');
 
   state.activeSeries.value = {
     series_id: '123',
@@ -775,45 +775,32 @@ test('drama detail modal state opens on openDramaDetail and closes on Escape/clo
     intro: '这是一部精彩短剧的简介',
     tags: ['都市', '逆袭']
   };
+  state.sidebarOpen.value = false;
 
-  // Open drama detail
+  // Open drama detail routes to sidebar 3-in-1 detail tab without a redundant modal
   state.openDramaDetail();
-  assert.equal(state.showDramaDetailModal.value, true);
-
-  // Close via onDramaModalKeydown with Escape
-  let stopped = false, prevented = false;
-  state.onDramaModalKeydown({
-    key: 'Escape',
-    stopPropagation: () => { stopped = true; },
-    preventDefault: () => { prevented = true; }
-  });
+  assert.equal(state.sidebarOpen.value, true);
+  assert.equal(state.sidebarTab.value, 'detail');
   assert.equal(state.showDramaDetailModal.value, false);
-  assert.ok(stopped && prevented);
 
-  // Reopen and close via closeDramaDetail
-  state.openDramaDetail();
-  assert.equal(state.showDramaDetailModal.value, true);
   state.closeDramaDetail();
-  assert.equal(state.showDramaDetailModal.value, false);
+  assert.equal(state.sidebarTab.value, 'episodes');
 });
 
-test('index.html includes sidebar drama header with fav heart icon button and drama detail modal with cast section', () => {
+test('index.html includes 3-in-1 sidebar detail tab with cast section and deduplicated header favorite', () => {
   const path = require('node:path');
   const html = fs.readFileSync(path.resolve(__dirname, '../../src/client/index.html'), 'utf-8');
-  assert.ok(html.includes('class="sidebar-fav-icon-btn"'), 'Heart icon button in top right must exist');
-  assert.ok(html.includes('class="fav-heart-icon"'), 'Heart icon must exist');
-  assert.ok(html.includes('class="sidebar-intro-preview"'), 'Intro preview in sidebar header must exist');
-  assert.ok(html.includes('class="drama-modal-overlay"'), 'Drama detail modal overlay must exist');
-  assert.ok(html.includes('class="drama-modal"'), 'Drama modal dialog must exist');
-  assert.ok(html.includes('class="drama-cast-section"'), 'Cast section in drama modal must exist');
+  assert.ok(!html.includes('class="sidebar-fav-icon-btn"'), 'Duplicate heart icon button in sidebar must be removed');
+  assert.ok(!html.includes('class="drama-modal-overlay"'), 'Redundant standalone drama detail modal must be removed');
+  assert.ok(html.includes('class="sidebar-detail-panel"'), 'Sidebar detail panel must exist');
+  assert.ok(html.includes('drama-cast-section'), 'Cast section in sidebar detail tab must exist');
   assert.ok(html.includes('openActorFromDrama'), 'Clicking cast card must trigger openActorFromDrama');
+  assert.ok(html.includes('class="svg-sprite"'), 'Unified linear SVG icon sprite must exist');
 });
 
-test('openActorFromDrama closes drama detail modal and opens actor detail', async () => {
-  let actorDetailRequested = null;
+test('openActorFromDrama opens actor detail modal directly from sidebar cast', async () => {
   const state = client(async (url) => {
     if (url.includes('/api/actors/')) {
-      actorDetailRequested = url;
       return response({
         success: true,
         actor: {
@@ -836,13 +823,10 @@ test('openActorFromDrama closes drama detail modal and opens actor detail', asyn
     ]
   };
 
-  // 1. Open drama detail modal
   state.openDramaDetail();
-  assert.equal(state.showDramaDetailModal.value, true);
+  assert.equal(state.sidebarTab.value, 'detail');
 
-  // 2. Click actor in drama
   state.openActorFromDrama(state.activeSeries.value.celebrities[0]);
-  assert.equal(state.showDramaDetailModal.value, false, 'Drama detail modal should close');
   assert.ok(state.activeActor.value, 'Actor modal should open with activeActor set');
   assert.equal(state.activeActor.value.actor_id, '7602119348190205246');
   assert.equal(state.activeActor.value.name, '王妈');
@@ -858,8 +842,8 @@ test('index.html layout includes header hamburger menu button, dropdown menu, an
   assert.ok(html.includes('openLogDir'), 'Open log dir item must exist');
   assert.ok(html.includes('openLogFile'), 'Open log file item must exist');
   assert.ok(html.includes('openAboutModal'), 'About modal item must exist');
-  assert.ok(html.includes('class="shortcuts-modal"'), 'Shortcuts modal dialog must exist');
-  assert.ok(html.includes('class="about-modal"'), 'About modal dialog must exist');
+  assert.ok(html.includes('shortcuts-modal'), 'Shortcuts modal dialog must exist');
+  assert.ok(html.includes('about-modal'), 'About modal dialog must exist');
 });
 
 test('app menu toggles and modals open and close correctly', async () => {
@@ -1554,16 +1538,14 @@ test('index.html and app.css include multi-season navigation and text selection 
   const html = fs.readFileSync(path.resolve(__dirname, '../../src/client/index.html'), 'utf-8');
   const css = fs.readFileSync(path.resolve(__dirname, '../../src/client/css/app.css'), 'utf-8');
 
-  // Verify series seasons button and icon in sidebar header
-  assert.ok(html.includes('sidebar-seasons-btn'), 'sidebar-seasons-btn must be present in index.html');
-  assert.ok(html.includes('📚'), 'Book icon must be used');
-  assert.ok(html.includes('系列全季'), 'Label must include 系列全季');
-
-  // Verify sidebar view tabs and seasons panel
+  // Verify 3-in-1 sidebar tabs (episodes / seasons / detail) with unified SVG icons
   assert.ok(html.includes('sidebar-view-tabs'), 'sidebar-view-tabs must be present');
   assert.ok(html.includes('sidebar-seasons-panel'), 'sidebar-seasons-panel must be present');
+  assert.ok(html.includes('sidebar-detail-panel'), 'sidebar-detail-panel must be present');
+  assert.ok(html.includes('#ic-layers'), 'Linear SVG layers icon must be used for seasons');
+  assert.ok(html.includes('系列全季'), 'Label must include 系列全季');
 
-  // Verify copy title button in drama modal
+  // Verify copy title button in sidebar detail panel
   assert.ok(html.includes('modal-copy-btn'), 'modal-copy-btn must be present');
   assert.ok(html.includes('copyDramaTitle'), 'copyDramaTitle method must be bound');
 
@@ -1573,9 +1555,9 @@ test('index.html and app.css include multi-season navigation and text selection 
   assert.ok(html.includes('season-playing-tag'), 'season-playing-tag badge must be present');
   assert.ok(html.includes('playing-bars'), 'Audio equalizer playing bars must be present');
 
-  // Verify CSS enables text selection for modals and descriptions
+  // Verify CSS enables text selection for sidebar detail panel and modals
   assert.ok(css.includes('user-select: text'), 'app.css must allow text selection');
-  assert.ok(css.includes('.drama-modal'), 'drama-modal must be styled for selectable text');
+  assert.ok(css.includes('.sidebar-detail-panel'), 'sidebar-detail-panel must be styled for selectable text');
   assert.ok(css.includes('.seasons-modal'), 'seasons-modal styles must exist');
   assert.ok(css.includes('.season-playing-tag'), 'season-playing-tag styling must exist');
 });
@@ -1945,3 +1927,194 @@ test('history card deletion, clear all history, unfavorite card, and next-season
   assert.equal(state.showNextSeasonPrompt.value, true);
   assert.equal(state.nextSeasonCandidate.value.series_id, '3002');
 });
+
+test('new theater shortcuts (D, [/], C), Esc closing danmaku panel, and ArrowLeft/Right danmaku seek work properly', () => {
+  const listeners = {};
+  let danmakuSeeks = 0;
+  function FakeDanmaku() {
+    this.seek = () => { danmakuSeeks++; };
+    this.play = () => {};
+    this.pause = () => {};
+    this.destroy = () => {};
+    this.resize = () => {};
+  }
+  const state = client(async () => response({ success: true, items: [{ time: 1, text: 'hi', likes: 1 }] }), {
+    Danmaku: FakeDanmaku,
+    window: { addEventListener: (name, fn) => { listeners[name] = fn; }, removeEventListener() {} }
+  });
+  state.mountForTest();
+  state.viewMode.value = 'theater';
+  state.activeSeries.value = { series_id: 's1', series_title: '测试剧' };
+  state.activeEpisodes.value = [{ vid: 'v1', vid_index: 1 }];
+  state.activeEpisodeIndex.value = 1;
+  state.duration.value = 100;
+  state.videoEl.value = { currentTime: 20, paused: false, playbackRate: 1, volume: 1, muted: false, pause() {}, play: () => Promise.resolve() };
+  state.danmakuLayer.value = { offsetWidth: 800, offsetHeight: 96 };
+  state.onPlay();
+
+  // Esc closes open danmaku panel without exiting theater
+  state.showDanmakuSettings.value = true;
+  let prevented = false;
+  listeners.keydown({ target: { tagName: 'DIV' }, code: 'Escape', key: 'Escape', preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(state.showDanmakuSettings.value, false);
+  assert.equal(state.viewMode.value, 'theater');
+
+  // ArrowLeft / ArrowRight seek video AND sync danmaku engine
+  const seeksBefore = danmakuSeeks;
+  listeners.keydown({ target: { tagName: 'DIV' }, code: 'ArrowRight', key: 'ArrowRight', preventDefault() {} });
+  assert.equal(state.videoEl.value.currentTime, 25);
+  assert.equal(danmakuSeeks, seeksBefore + 1);
+  assert.equal(state.osdIcon.value, 'forward');
+
+  listeners.keydown({ target: { tagName: 'DIV' }, code: 'ArrowLeft', key: 'ArrowLeft', preventDefault() {} });
+  assert.equal(state.videoEl.value.currentTime, 20);
+  assert.equal(danmakuSeeks, seeksBefore + 2);
+  assert.equal(state.osdIcon.value, 'rewind');
+
+  // [ and ] step playback speed
+  assert.equal(state.playbackRate.value, '1.0');
+  listeners.keydown({ target: { tagName: 'DIV' }, code: 'BracketRight', key: ']', preventDefault() {} });
+  assert.equal(state.playbackRate.value, '1.25');
+  assert.equal(state.osdIcon.value, 'speed');
+  listeners.keydown({ target: { tagName: 'DIV' }, code: 'BracketLeft', key: '[', preventDefault() {} });
+  assert.equal(state.playbackRate.value, '1.0');
+
+  // C toggles fit mode with OSD
+  assert.equal(state.fitMode.value, 'contain');
+  listeners.keydown({ target: { tagName: 'DIV' }, key: 'c', preventDefault() {} });
+  assert.equal(state.fitMode.value, 'cover');
+  assert.equal(state.osdIcon.value, 'fit-cover');
+
+  // D toggles danmaku with OSD
+  assert.equal(state.danmakuEnabled.value, true);
+  listeners.keydown({ target: { tagName: 'DIV' }, key: 'd', preventDefault() {} });
+  assert.equal(state.danmakuEnabled.value, false);
+  assert.equal(state.osdIcon.value, 'danmaku');
+});
+
+test('seamless catalog & actor load-more deduplicates, rolls back page on error, and sets actorError on first-page failure', async () => {
+  let failActorPage1 = false;
+  let failCatalogPage2 = false;
+  const state = client(async url => {
+    if (url.startsWith('/api/catalog?category=hot-drama&page=1')) {
+      return response({ results: [{ series_id: 'a1' }, { series_id: 'a2' }], hasMore: true });
+    }
+    if (url.startsWith('/api/catalog?category=hot-drama&page=2')) {
+      if (failCatalogPage2) throw new Error('network error');
+      return response({ results: [{ series_id: 'a2' }, { series_id: 'a3' }], hasMore: false });
+    }
+    if (url.startsWith('/api/actors/ranking?page=1')) {
+      if (failActorPage1) return response({ success: false, error: '榜单维护中' });
+      return response({ success: true, actors: [{ actor_id: 'p1', rank: 1, name: '演员1' }], has_more: true });
+    }
+    if (url.startsWith('/api/actors/ranking?page=2')) {
+      return response({ success: true, actors: [{ actor_id: 'p1', rank: 1, name: '演员1' }, { actor_id: 'p2', rank: 2, name: '演员2' }], has_more: false });
+    }
+    return response([]);
+  });
+
+  state.switchTab('hot-drama');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(Array.from(state.currentDramas.value, d => d.series_id), ['a1', 'a2']);
+
+  // Error on loadMore rolls back currentPage and sets catalogMoreError
+  failCatalogPage2 = true;
+  await state.loadMoreCatalog();
+  assert.equal(state.currentPage.value, 1);
+  assert.ok(state.catalogMoreError.value.length > 0);
+
+  // Retry succeeds and appends deduplicated items
+  failCatalogPage2 = false;
+  await state.loadMoreCatalog();
+  assert.equal(state.currentPage.value, 2);
+  assert.deepEqual(Array.from(state.currentDramas.value, d => d.series_id), ['a1', 'a2', 'a3']);
+  assert.equal(state.hasMore.value, false);
+
+  // Actor ranking first-page error populates actorError
+  failActorPage1 = true;
+  state.switchTab('actors');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(state.actorError.value, /维护中/);
+
+  // Retry loads page 1 and loadMoreActors appends deduplicated page 2
+  failActorPage1 = false;
+  await state.loadActorRankings();
+  assert.equal(state.actorError.value, '');
+  assert.deepEqual(Array.from(state.actors.value, a => a.actor_id), ['p1']);
+  await state.loadMoreActors();
+  assert.deepEqual(Array.from(state.actors.value, a => a.actor_id), ['p1', 'p2']);
+  assert.equal(state.actorHasMore.value, false);
+});
+
+test('quick card favorite, continue-watching in-place sync, episode sort/locate, search exit, and fullscreen sidebar auto-collapse work cleanly', async () => {
+  const docListeners = {};
+  const doc = {
+    fullscreenElement: null,
+    documentElement: { classList: { add() {} } },
+    body: { classList: { toggle() {}, add() {} } },
+    addEventListener(name, fn) { docListeners[name] = fn; },
+    removeEventListener() {}
+  };
+  let favToggled = false;
+  const state = client(async (url) => {
+    if (url === '/api/favorites/toggle') {
+      favToggled = !favToggled;
+      return response({ is_favorite: favToggled });
+    }
+    return response({ results: [], hasMore: false });
+  }, { document: doc });
+  state.mountForTest();
+
+  // Quick card favorite syncs favoriteIds and activeSeries isFavorited
+  state.activeSeries.value = { series_id: 's99', series_title: '测试短剧', total: 60 };
+  await state.toggleCardFavorite({ series_id: 's99', series_title: '测试短剧', episode_count: 60 }, { stopPropagation() {} });
+  assert.equal(state.isDramaFavorited('s99'), true);
+  assert.equal(state.isFavorited.value, true);
+
+  // Episode sort & locate syncs currentGroup
+  state.activeEpisodes.value = Array.from({ length: 40 }, (_, i) => ({ vid: `v${i + 1}`, vid_index: i + 1 }));
+  state.activeEpisodeIndex.value = 35;
+  state.currentGroup.value = { start: 1, end: 30 };
+  state.locateCurrentEpisode();
+  assert.deepEqual({ ...state.currentGroup.value }, { start: 31, end: 40 });
+  state.toggleEpisodeSort();
+  assert.equal(state.displayedGroupEpisodes.value[0].vid_index, 40);
+  assert.equal(state.displayedGroupEpisodes.value.at(-1).vid_index, 31);
+
+  // Continue watching updates in-place on closeTheater without extra fetch
+  state.viewMode.value = 'theater';
+  state.currentTime.value = 45;
+  state.duration.value = 100;
+  state.closeTheater();
+  assert.equal(state.continueWatchingList.value[0].series_id, 's99');
+  assert.equal(state.continueWatchingList.value[0].episode_index, 35);
+
+  // Search clear in search tab returns to previous tab
+  state.switchTab('hot-drama');
+  state.searchKeyword.value = '战神';
+  await state.handleSearch();
+  assert.equal(state.currentTab.value, 'search');
+  assert.equal(state.activeSearchQuery.value, '战神');
+  state.clearSearch();
+  assert.equal(state.currentTab.value, 'hot-drama');
+  assert.equal(state.activeSearchQuery.value, '');
+
+  // Fullscreen entry auto-collapses sidebar and exit restores prior state
+  state.sidebarOpen.value = true;
+  doc.fullscreenElement = {};
+  docListeners.fullscreenchange();
+  assert.equal(state.isFullscreen.value, true);
+  assert.equal(state.sidebarOpen.value, false);
+  doc.fullscreenElement = null;
+  docListeners.fullscreenchange();
+  assert.equal(state.isFullscreen.value, false);
+  assert.equal(state.sidebarOpen.value, true);
+
+  // Direct switchEpisode with autoPlay: false must not call video.play()
+  let playCalls = 0;
+  state.videoEl.value = { currentTime: 0, pause() {}, play() { playCalls++; return Promise.resolve(); } };
+  state.switchEpisode({ vid: 'v36', vid_index: 36 }, { autoPlay: false });
+  assert.equal(playCalls, 0);
+});
+
