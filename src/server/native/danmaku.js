@@ -515,9 +515,15 @@ async function fetchDanmaku(options = {}) {
         }
         if (page > 0) {
           await new Promise(resolve => {
-            const t = setTimeout(resolve, PAGE_GAP_MS);
-            t.unref?.();
-            controller.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+            const onAbort = () => {
+              clearTimeout(t);
+              resolve();
+            };
+            const t = setTimeout(() => {
+              controller.signal.removeEventListener('abort', onAbort);
+              resolve();
+            }, PAGE_GAP_MS);
+            controller.signal.addEventListener('abort', onAbort, { once: true });
           });
           if (controller.signal.aborted) {
             failure = '弹幕请求已取消';
