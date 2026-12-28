@@ -1,0 +1,159 @@
+{
+  "sm3": [
+    {
+      "label": "empty",
+      "inputHex": "",
+      "digestHex": "1ab21d8355cfa17f8e61194831e81a8f22bec8c728fefb747ed035eb5082aa2b"
+    },
+    {
+      "label": "abc",
+      "inputHex": "616263",
+      "digestHex": "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0"
+    },
+    {
+      "label": "64-bytes",
+      "inputHex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+      "digestHex": "616ec433c359e7c2b19f360e2b8f2a1b6e9ed76b8dc1a7d207b31a5341c611e9"
+    },
+    {
+      "label": "chinese-utf8",
+      "inputHex": "e7baa2e69e9ce5bc80e6ba90e692ade694bee599a82d534d33e6b58be8af95e59091e9878f2d32303236",
+      "digestHex": "232dd0b095b0cfe7985ce4b74ae972d90de016cdda9395a201cdd2bc535b1d5a"
+    },
+    {
+      "label": "multi-block-300",
+      "inputHex": "00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed1237",
+      "digestHex": "806b3807997b9ca752313a4b9d4ec5774c57b913aed865317d80ff7022710d5b"
+    }
+  ],
+  "simon": {
+    "keyHex": [
+      "0123456789abcdf0",
+      "fedcba9876543000",
+      "0f1e2d3c4b5a6980",
+      "8796a5b4c3d2e000"
+    ],
+    "inLeftHex": "1111222233334444",
+    "inRightHex": "5555666677778888",
+    "outLeftHex": "6f35ae3f97da49ae",
+    "outRightHex": "c175284b310a96ab"
+  },
+  "argus": {
+    "query": "iid=1624456208327972&device_id=1624456208323876&aid=1967&app_name=novelapp&version_code=72132&version_name=7.2.1.32&device_platform=android&device_brand=Xiaomi&os_version=13&cdid=91d56f7e-c027-4ce9-9a3c-229d59a13c3b",
+    "stubHex": "ed38bb59ae6490909024e6516cb96846",
+    "ts": 1794307248,
+    "aid": 1967,
+    "licenseId": 1611921764,
+    "deviceId": "1624456208323876",
+    "installId": "1624456208327972",
+    "randField": 305419896,
+    "ladonRandomHex": "11223344",
+    "expectedLadon": "ESIzRDSRXDZkypAVF89AaNHxLwoUr0z1fIm4duijgcZOk7s+",
+    "expectedArgus": "8oHAH26Sbp9WBxIQWA8MN9eox+aFcBalk7RNICCaGHil3W1YVOWrcZmGSWRmAIhHqYmZmEU+iTmJ5za4BWorpdAcWn9iVZqzmvWGCr1gW39azrl+9g+cCpxLmyRgU+5VP1rxIgr+JqvmJEgKSIgX6XYzB5AwtKvV7TRLqNL3nVvcEX74oldx0j907f4qjV0bfWaRmo1Qf5Pf2d8DDYZPZXFVJVnLfUXNLaUP0ecNWtXKDh/s2ZPR5/e7WIy+3Rab7ttBM2AjKstVuUZdRA2mtjResaKJm24y+kwH+VIVTlj/MQ=="
+  },
+  "v5EmptyGet": {
+    "base": "https://example.test/tab",
+    "queryOrder": [
+      "aid",
+      "app_name",
+      "version_code",
+      "version_name",
+      "update_version_code",
+      "manifest_version_code",
+      "os",
+      "ssmix",
+      "channel",
+      "device_platform",
+      "device_type",
+      "device_brand",
+      "os_version",
+      "os_api",
+      "ac",
+      "language",
+      "host_abi",
+      "iid",
+      "cdid",
+      "device_id",
+      "video_id",
+      "video_id_type",
+      "device_level"
+    ],
+    "values": {
+      "aid": "8662",
+      "app_name": "novelread",
+      "version_code": "74732",
+      "version_name": "7.4.7.32",
+      "update_version_code": "74732",
+      "manifest_version_code": "74732",
+      "os": "android",
+      "ssmix": "a",
+      "channel": "update_64",
+      "device_platform": "android",
+      "device_type": "25053RT47C",
+      "device_brand": "Redmi",
+      "os_version": "16",
+      "os_api": "36",
+      "ac": "wifi",
+      "language": "zh",
+      "host_abi": "arm64-v8a",
+      "iid": "456",
+      "cdid": "synthetic-cdid",
+      "device_id": "123",
+      "video_id": "7400000000000000001",
+      "video_id_type": "0",
+      "device_level": "1"
+    },
+    "nowMs": 1800000000000,
+    "startedMs": 1800000000000,
+    "nonce": "synthetic",
+    "expectedUrl": "https://example.test/tab?aid=8662&app_name=novelread&version_code=74732&version_name=7.4.7.32&update_version_code=74732&manifest_version_code=74732&os=android&ssmix=a&channel=update_64&device_platform=android&device_type=25053RT47C&device_brand=Redmi&os_version=16&os_api=36&ac=wifi&language=zh&host_abi=arm64-v8a&iid=456&cdid=synthetic-cdid&device_id=123&video_id=7400000000000000001&video_id_type=0&device_level=1&_rticket=1800000000024",
+    "expectedHeaders": {
+      "x-khronos": "1800000000",
+      "x-helios": "AAAAgOldh6XkgPCcSOD+1hk6geYVwA9oX+NbtYeS3DNddvJe",
+      "x-medusa": "BdJJay2ZBqFJp0QoP2fnRyK/hT0AAAABzYoAABCAAbsBWFu2vw8fWbLmbHcwqjaKnKMwliyn4krKsQnj8Jau2ug1L9MmAvSZRR0ChaIiZ2m/TGSiaD3u/nMzXGWruPRC0Hdl8S2Z5QvBcqo/UGzPn3ZyRLSL3aUt6/RkdJGAvBrfeCGTEwaOS6PmQoyOkpHlyWAXd4N6rg+J86LOcZtlNvy93txV5MHKrKUnMYzXBTPT/oTX2ib9vLyWTMku9dFiaVDnXpmbdy9MnsFNrLXjp6V/TP4Br/7npwvHBvxjm1sXmEPRhuIw5HN4OdgY0D3+I6l4dOGG3WCpKGEOLWtPMBEfYkiiK2tPWVgRpu7NXmad/r5EARXpVxJqF8hz22JSFHcr9D4HyELjp7fA6t02mjbDwPcbgi/wx03TKR5MzjeqJ0dnH55BIfffPWRxz2VIxRfDC5KuqD2MvlGjmtBDxFagj+U/Wtc6wNf/qNYLXC2Yt6kA5+UBqL4/Xzc5cRdrJQARYyaQUHu0w4IAQKZJwRV97kEDhFrDyo3EiDZtLlFPosYrPdAPJSBoqw7QUSDd4G/rUgO7X5iorEV6Y5umM7KDKsCDTnDMa+4AAstG4JwRdUqh2Aenk9gIyS1TtzpDI9QaSRQ/pMR3tG2BtZsHWbaRr2EeOrr7/veuP16EZEM5pwpFFabXuhZecSjfPUGEDiCCgVs4FdvYA6nzubXTaA9RGnUIsWKvDm9LDBHe7qxHDgdkpaJE8skI3pLf/rO/unU8QkdB4W4UbDaW/aYa6mrFecgs7NN0unMU/DiChlXy3jTb4/129b14PkMxGnAuZVXRXVgSTfSLZb0mv3G2R1B2cGFKFgvaJCukWJo+u///f////3//AIA="
+    }
+  },
+  "danmakuSign": {
+    "stampMs": 1794307248123,
+    "stamp": 1794307248,
+    "deviceId": "1624456208323876",
+    "installId": "1624456208327972",
+    "nonceHex": "0102030405060708090a0b",
+    "expectedQuery": "_rticket=1794307248123&ac=wifi&aid=8662&app_name=novelread&channel=update_64&device_brand=Redmi&device_id=1624456208323876&device_platform=android&device_type=25053RT47C&dpi=520&iid=1624456208327972&language=zh&manifest_version_code=73532&os=android&os_api=36&os_version=16&resolution=1280%2A2772&ssmix=a&update_version_code=73532&version_code=73532&version_name=7.3.5.32",
+    "expectedHeaders": {
+      "X-Gorgon": "840440e20000c7c4de85ff447dece3898d8546b77f949e3b1d6d",
+      "X-Khronos": "1794307248",
+      "X-SS-Req-Ticket": "1794307248000",
+      "X-SS-STUB": "",
+      "X-Argus": "PMxPj+JImxTKEfQuAsVmWpqWvXn24tLjO2jpfeWToCpMYNZtkYf5euceggDL9yXcSH97KoHorGGW5tiIxNprQhdf3LzurosNfa4r2nbB847pxVrdmIWCwbfYXRyB/ncbgK9Znm76lw2TnAjK9p2IhO7x+k3ASlZvg9H2d70keNMWo0AepLVn433tUzbm3jhu/okxlIv/yWZnBVCnYOoW/JQJ",
+      "X-Ladon": "AwQFBukQcZervH2SKsk04aESLMtnfrwAzFAlv0Cqi9J16ndL"
+    }
+  },
+  "spade": {
+    "spadeA": "kLMT9VuyEvtZshL5X7UR+0G2DvlfqSbQXakm0luuJdClrA==",
+    "expectedKeyHex": "00112233445566778899aabbccddeeff",
+    "urlSeedBase64": "ASNFZ4mrze8BI0VniavN7w==",
+    "urlCipherBase64": "qAABAOu45wuebchmCnXvLfWNg+kDHokEey1CWfOpV/hIaFXXJ8ku5iGhmskU/mjrM/IXBHtDOufLF3MazD6eV6ay/Cj9xto/2wafJtj3lfV+A0kVQ9LkABSMOG9yEILsYjq9RA==",
+    "expectedUrl": "https://v3-default.fqnovelvod.com/video/tos/cn/sample_1080p.mp4?expire=1800000000"
+  },
+  "cencMp4": {
+    "keyHex": "00112233445566778899aabbccddeeff",
+    "nonceHex": "a1b2c3d4e5f60708",
+    "plainBase64": "SE9OR0dVTy1JT1MtQ0VOQy1TQU1QTEUtUEFZTE9BRC0wMTIzNDU2Nzg5QUJDREVGLUVORC1PRi1TQU1QTEUtQkxPQ0shIQ==",
+    "moovFirst": {
+      "encryptedBase64": "AAAAFGZ0eXBpc29tAAACAGlzb20AAAEObW9vdgAAAQZ0cmFrAAAA/m1kaWEAAAD2bWluZgAAAO5zdGJsAAAAhnN0c2QAAAAAAAAAAQAAAHZlbmN2AAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAABDgHgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADGh2Y0MBAWAAAAAAFHNpbmYAAAAMZnJtYWh2YzEAAAAYc3RzegAAAAAAAAAAAAAAAQAAAEYAAAAUc3RjbwAAAAAAAAABAAABKgAAABxzdHNjAAAAAAAAAAEAAAABAAAAAQAAAAEAAAAYc2VuYwAAAAAAAAABobLD1OX2BwgAAABObWRhdC2BjjzbDB+XZGs9f1KlBPzh4XceJ+1PBjM3kIhHQnvoQkLfbi+NLIWdgBiDjg8M1LVLq0jh0OzJIk+klMIDg/GzPWRyem4=",
+      "decryptedBase64": "AAAAFGZ0eXBpc29tAAACAGlzb20AAADibW9vdgAAANp0cmFrAAAA0m1kaWEAAADKbWluZgAAAMJzdGJsAAAAcnN0c2QAAAAAAAAAAQAAAGJodmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAABDgHgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADGh2Y0MBAWAAAAAAGHN0c3oAAAAAAAAAAAAAAAEAAABGAAAAFHN0Y28AAAAAAAAAAQAAAP4AAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAATm1kYXRIT05HR1VPLUlPUy1DRU5DLVNBTVBMRS1QQVlMT0FELTAxMjM0NTY3ODlBQkNERUYtRU5ELU9GLVNBTVBMRS1CTE9DSyEh"
+    },
+    "moovLastCo64": {
+      "encryptedBase64": "AAAAFGZ0eXBpc29tAAACAGlzb20AAABObWRhdC2BjjzbDB+XZGs9f1KlBPzh4XceJ+1PBjM3kIhHQnvoQkLfbi+NLIWdgBiDjg8M1LVLq0jh0OzJIk+klMIDg/GzPWRyem4AAAESbW9vdgAAAQp0cmFrAAABAm1kaWEAAAD6bWluZgAAAPJzdGJsAAAAhnN0c2QAAAAAAAAAAQAAAHZlbmN2AAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAABDgHgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADGh2Y0MBAWAAAAAAFHNpbmYAAAAMZnJtYWh2YzEAAAAYc3RzegAAAAAAAAAAAAAAAQAAAEYAAAAYY282NAAAAAAAAAABAAAAAAAAAQIAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAGHNlbmMAAAAAAAAAAaGyw9Tl9gcI",
+      "decryptedBase64": "AAAAFGZ0eXBpc29tAAACAGlzb20AAADmbW9vdgAAAN50cmFrAAAA1m1kaWEAAADObWluZgAAAMZzdGJsAAAAcnN0c2QAAAAAAAAAAQAAAGJodmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAABDgHgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADGh2Y0MBAWAAAAAAGHN0c3oAAAAAAAAAAAAAAAEAAABGAAAAGGNvNjQAAAAAAAAAAQAAAAAAAAECAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAABAAAAAQAAAE5tZGF0SE9OR0dVTy1JT1MtQ0VOQy1TQU1QTEUtUEFZTE9BRC0wMTIzNDU2Nzg5QUJDREVGLUVORC1PRi1TQU1QTEUtQkxPQ0shIQ==",
+      "planTotalSize": 328,
+      "planSegmentCount": 3,
+      "planSampleCount": 1
+    },
+    "simpleMoovLast": {
+      "encryptedBase64": "AAAACGZ0eXAAAABObWRhdC2BjjzbDB+XZGs9f1KlBPzh4XceJ+1PBjM3kIhHQnvoQkLfbi+NLIWdgBiDjg8M1LVLq0jh0OzJIk+klMIDg/GzPWRyem4AAACIbW9vdgAAAIB0cmFrAAAAeG1kaWEAAABwbWluZgAAAGhzdGJsAAAAGHN0c3oAAAAAAAAAAAAAAAEAAABGAAAAFHN0Y28AAAAAAAAAAQAAABAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAGHNlbmMAAAAAAAAAAaGyw9Tl9gcI",
+      "decryptedBase64": "AAAACGZ0eXAAAABwbW9vdgAAAGh0cmFrAAAAYG1kaWEAAABYbWluZgAAAFBzdGJsAAAAGHN0c3oAAAAAAAAAAAAAAAEAAABGAAAAFHN0Y28AAAAAAAAAAQAAAIAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAATm1kYXRIT05HR1VPLUlPUy1DRU5DLVNBTVBMRS1QQVlMT0FELTAxMjM0NTY3ODlBQkNERUYtRU5ELU9GLVNBTVBMRS1CTE9DSyEh"
+    }
+  }
+}

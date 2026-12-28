@@ -1,0 +1,46 @@
+name: iOS CI (HongguoCore & App)
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/ios-*'
+    paths:
+      - 'ios/**'
+      - 'scripts/generate-ios-golden-vectors.js'
+      - '.github/workflows/ios-ci.yml'
+  pull_request:
+    paths:
+      - 'ios/**'
+      - 'scripts/generate-ios-golden-vectors.js'
+      - '.github/workflows/ios-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ios-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hongguo-core:
+    name: Build & Test HongguoCore (macOS test + iOS arm64 SDK build)
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Show Xcode & Swift version
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run HongguoCore Swift unit tests (golden vectors + loopback HTTP 206)
+        working-directory: ios/Packages/HongguoCore
+        run: swift test --parallel
+
+      - name: Verify HongguoCore compiles for generic iOS (arm64 SDK)
+        working-directory: ios/Packages/HongguoCore
+        run: |
+          xcodebuild build \
+            -scheme HongguoCore \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO
