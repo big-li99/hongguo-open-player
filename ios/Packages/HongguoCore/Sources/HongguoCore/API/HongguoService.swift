@@ -34,6 +34,8 @@ public actor HongguoService {
     public let loopbackServer: LoopbackMediaServer
     public let userStore: UserStore
     public let hostMetrics: HostMetricsTracker
+    public let account: AccountClient
+    public let progressSync: ProgressSyncService
 
     private var preparedCache: [String: (stream: PreparedStream, expiresAtMs: Int64)] = [:]
     private var inFlightPrepare: [String: Task<PreparedStream, Error>] = [:]
@@ -41,10 +43,13 @@ public actor HongguoService {
 
     public init(
         deviceStore: any DeviceCredentialStore = KeychainDeviceStore(),
+        accountStore: any AccountCredentialStore = KeychainAccountStore(),
         userDataDirectory: URL = UserStore.defaultAppDirectory()
     ) {
         let dm = PlaybackDeviceManager(store: deviceStore)
         let app = AppSourceClient(deviceManager: dm)
+        let store = UserStore(directory: userDataDirectory)
+        let acc = AccountClient(deviceManager: dm, store: accountStore)
         self.deviceManager = dm
         self.appSource = app
         self.catalog = CatalogClient(appSource: app)
@@ -52,8 +57,10 @@ public actor HongguoService {
         self.searchClient = SearchClient(appSource: app)
         self.danmaku = DanmakuClient(deviceManager: dm)
         self.loopbackServer = LoopbackMediaServer()
-        self.userStore = UserStore(directory: userDataDirectory)
+        self.userStore = store
         self.hostMetrics = HostMetricsTracker()
+        self.account = acc
+        self.progressSync = ProgressSyncService(account: acc, userStore: store)
     }
 
     // MARK: - Lifecycle

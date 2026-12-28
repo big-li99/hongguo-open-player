@@ -104,6 +104,17 @@ public actor AppSourceClient {
         "/reading/bookapi/plan/v",
     ]
 
+    public static let allowedAccountPaths: Set<String> = [
+        "/reading/user/info/v1/",
+        "/reading/bookapi/read_history/list/v1/",
+        "/reading/bookapi/read_history/update/v1/",
+        "/reading/bookapi/read_progress/list/v1/",
+        "/reading/bookapi/multi-detail/v1/",
+        "/reading/bookapi/read_progress/upload/v1/",
+        "/reading/bookapi/bookmall/tab/v",
+        "/reading/bookapi/bookmall/cell/change/v",
+    ]
+
     private static let h264Codecs: Set<String> = ["h264", "avc", "avc1"]
     private static let hevcCodecs: Set<String> = ["hevc", "h265", "hvc1", "hev1", "bytevc1"]
     private static let bytevc2Codecs: Set<String> = ["bytevc2", "bvc2"]
@@ -322,6 +333,109 @@ public actor AppSourceClient {
             "x-tt-dt": "",
         ]
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        return req
+    }
+
+    /// Signs account profile / cloud history / progress upload requests matching `signedAccountRequest` in `app-source.js`.
+    /// Note: Cookie header is intentionally NOT injected here so account sessions remain isolated from anonymous playback cookies.
+    public static func buildSignedAccountRequest(
+        apiPath: String,
+        queryValues: [(String, String)] = [],
+        deviceId: String,
+        iid: String,
+        cdid: String,
+        payloadData: Data? = nil,
+        gzip: Bool = false,
+        host: String = "api5-normal-sinfonlinea.fqnovel.com"
+    ) throws -> URLRequest {
+        guard allowedAccountPaths.contains(apiPath) else {
+            throw AppSourceError.invalidInput("不支持的账号接口")
+        }
+        let validDigits: (String) -> Bool = { val in
+            !val.isEmpty && val.count <= 30 && val.allSatisfy({ $0.isASCII && $0.isNumber }) && val.contains(where: { $0 != "0" })
+        }
+        let validCdid = cdid.count == 36 && cdid.allSatisfy { c in
+            (c.isASCII && c.isHexDigit) || c == "-"
+        }
+        guard validDigits(deviceId), validDigits(iid), validCdid else {
+            throw AppSourceError.invalidInput("账号请求设备身份无效")
+        }
+
+        let isWrite = payloadData != nil
+        let versionCode = isWrite ? "73932" : "72232"
+        let versionName = isWrite ? "7.3.9.32" : "7.2.2.32"
+
+        var pairs: [(String, String)] = queryValues
+        for (k, v) in Self.baseDevicePairs {
+            switch k {
+            case "version_code", "manifest_version_code", "update_version_code", "pv_player":
+                pairs.append((k, versionCode))
+            case "version_name":
+                pairs.append((k, versionName))
+            default:
+                pairs.append((k, v))
+            }
+        }
+        pairs.append(("iid", iid))
+        pairs.append(("device_id", deviceId))
+        pairs.append(("cdid", cdid))
+
+        let bodyData: Data?
+        if let rawPayload = payloadData {
+            bodyData = gzip ? try CryptoPrimitives.gzipCompress(rawPayload) : rawPayload
+        } else {
+            bodyData = nil
+        }
+        let bodyMd5 = bodyData.map { CryptoPrimitives.md5($0) } ?? [UInt8](repeating: 0, count: 16)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let khronos = UInt32(truncatingIfNeeded: nowMs / 1000)
+
+        var chosenQuery = ""
+        var chosenTicket = nowMs
+        var found = false
+        for n in 0..<128 {
+            let ticket = nowMs + Int64(n)
+            let qPairs = pairs + [("ts", String(khronos)), ("_rticket", String(ticket))]
+            let query = CryptoPrimitives.urlEncodeOrderedPairs(qPairs, quotePlus: false)
+            if V3Signer.branchOf(queryString: query, body: bodyData, khronos: khronos, precomputedBodyMd5: bodyMd5) == 0 {
+                chosenQuery = query
+                chosenTicket = ticket
+                found = true
+                break
+            }
+        }
+        guard found else { throw AppSourceError.invalidInput("无法生成账号请求签名") }
+
+        let url = try WebMediaGuard.checkedHTTPSURL("https://\(host)\(apiPath)?\(chosenQuery)", allowedDomains: ["fqnovel.com", "snssdk.com"])
+        var req = URLRequest(url: url)
+        req.httpMethod = isWrite ? "POST" : "GET"
+        req.httpBody = bodyData
+        req.timeoutInterval = 15
+
+        let headers: [String: String] = [
+            "User-Agent": Self.searchUA.replacingOccurrences(of: "72232", with: versionCode),
+            "Accept": "application/json; charset=utf-8,application/x-protobuf",
+            "x-ss-req-ticket": String(chosenTicket),
+            "x-tt-request-tag": "t=0;n=0",
+            "sdk-version": "2",
+            "passport-sdk-version": "50561",
+            "x-xs-from-web": "0",
+            "x-khronos": String(khronos),
+            "x-ladon": Data(CryptoPrimitives.writeUInt32BE(khronos)).base64EncodedString(),
+            "x-argus": Data(CryptoPrimitives.writeUInt32LE(khronos)).base64EncodedString(),
+            "x-gorgon": V3Signer.xGorgon(query: chosenQuery, body: bodyData, timestamp: khronos, random: UInt16.random(in: 0...UInt16.max)),
+            "x-helios": V3Signer.helios(khronos: khronos),
+            "x-medusa": V3Signer.buildMedusa(queryString: chosenQuery, body: bodyData, khronos: khronos, deviceId: deviceId, versionName: versionName),
+            "x-tt-dt": "",
+        ]
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        if let bodyData {
+            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            req.setValue(CryptoPrimitives.md5Hex(bodyData, uppercase: true), forHTTPHeaderField: "x-ss-stub")
+            if gzip {
+                req.setValue("gzip", forHTTPHeaderField: "Content-Encoding")
+            }
+        }
         return req
     }
 

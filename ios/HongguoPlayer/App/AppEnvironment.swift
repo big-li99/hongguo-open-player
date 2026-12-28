@@ -27,6 +27,9 @@ final class AppEnvironment: ObservableObject {
     @Published var favorites: [FavoriteRecord] = []
     @Published var searchHistory: [String] = []
     @Published var activePlaybackRequest: PlaybackLaunchRequest?
+    @Published var accountStatus: AccountStatus = AccountStatus(loggedIn: false, user: nil, expiresAtMs: 0, expired: false, notice: "")
+    @Published var syncStatus: ProgressSyncStatus = ProgressSyncStatus()
+    @Published var showLoginSheet: Bool = false
 
     private var didBootstrap = false
 
@@ -43,11 +46,44 @@ final class AppEnvironment: ObservableObject {
         didBootstrap = true
         configureAudioSession()
         await refreshUserData()
+        await refreshAccountAndSyncStatus()
         do {
             try await service.ensureMediaServerRunning()
         } catch {
             CoreLogger.shared.error("App", "启动本地媒体桥失败: \(error.localizedDescription)")
         }
+        if accountStatus.loggedIn {
+            Task {
+                _ = await self.syncNow(mode: "auto")
+            }
+        }
+    }
+
+    func refreshAccountAndSyncStatus() async {
+        accountStatus = await service.account.status()
+        syncStatus = await service.progressSync.status()
+    }
+
+    @discardableResult
+    func syncNow(mode: String = "auto") async -> ProgressSyncOutcome {
+        syncStatus = await service.progressSync.status()
+        let outcome = await service.progressSync.syncBidirectional(mode: mode)
+        await refreshUserData()
+        await refreshAccountAndSyncStatus()
+        return outcome
+    }
+
+    func syncForHistoryView() async {
+        guard accountStatus.loggedIn else { return }
+        _ = await service.progressSync.syncForHistoryView()
+        await refreshUserData()
+        await refreshAccountAndSyncStatus()
+    }
+
+    func logoutAccount() async {
+        await service.account.logout()
+        await service.progressSync.onLogout()
+        await refreshAccountAndSyncStatus()
     }
 
     func configureAudioSession() {

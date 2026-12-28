@@ -155,6 +155,16 @@ public enum UserStoreError: Error, LocalizedError, Sendable {
     }
 }
 
+public struct CloudMergeEntry: Sendable, Equatable {
+    public let record: WatchProgressRecord
+    public let expectedLocalUpdatedAt: Int64?
+
+    public init(record: WatchProgressRecord, expectedLocalUpdatedAt: Int64? = nil) {
+        self.record = record
+        self.expectedLocalUpdatedAt = expectedLocalUpdatedAt
+    }
+}
+
 /// Actor-isolated desktop-compatible user store with atomic `.tmp` + `.bak` writes and JSON import/export.
 public actor UserStore {
     private static let maxHistoryEntries = 1000
@@ -203,6 +213,104 @@ public actor UserStore {
 
     public func preferences() -> PlayerPreferences {
         state.preferences
+    }
+
+    public func deletedHistoryMap() -> [String: Int64] {
+        state.deletedHistory
+    }
+
+    public func pendingSyncCount() -> Int {
+        state.history.values.filter { item in
+            item.sync_pending == true && Self.isValidVid(item.vid)
+        }.count
+    }
+
+    @discardableResult
+    public func applyCloudMergedHistory(_ entries: [CloudMergeEntry]) throws -> [String] {
+        guard !entries.isEmpty else { return [] }
+        var applied: [String] = []
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        for entry in entries {
+            let rec = entry.record
+            let sid = rec.series_id
+            guard Self.isValidSeriesId(sid) else { continue }
+            let recordUpdatedAt = rec.updated_at > 0 ? rec.updated_at : nowMs
+            let deletedAt = state.deletedHistory[sid] ?? 0
+            if deletedAt > 0 && recordUpdatedAt <= deletedAt {
+                continue
+            }
+            let current = state.history[sid]
+            if let current, let expected = entry.expectedLocalUpdatedAt, current.updated_at > expected {
+                continue
+            }
+            if deletedAt > 0 && recordUpdatedAt > deletedAt {
+                state.deletedHistory.removeValue(forKey: sid)
+            }
+
+            var watchedSet = Set(current?.watched_indexes ?? [])
+            for idx in rec.watched_indexes where idx > 0 {
+                watchedSet.insert(idx)
+            }
+            if rec.episode_index >= 1 {
+                watchedSet.insert(rec.episode_index)
+            }
+
+            let sanitizedTitle = Self.sanitizeText(rec.series_title)
+            let sanitizedCover = Self.sanitizeURL(rec.cover)
+            let sanitizedVid = Self.isValidVid(rec.vid) ? rec.vid : ""
+
+            let merged = WatchProgressRecord(
+                series_id: sid,
+                series_title: sanitizedTitle.isEmpty ? (current?.series_title ?? "") : sanitizedTitle,
+                cover: sanitizedCover.isEmpty ? (current?.cover ?? "") : sanitizedCover,
+                episode_index: max(1, rec.episode_index),
+                episode_count: rec.episode_count > 0 ? rec.episode_count : (current?.episode_count ?? 0),
+                vid: sanitizedVid.isEmpty ? (current?.vid ?? "") : sanitizedVid,
+                position_sec: max(0, rec.position_sec),
+                duration_sec: rec.duration_sec > 0 ? rec.duration_sec : (current?.duration_sec ?? 0),
+                watched_indexes: Array(watchedSet).sorted().prefix(10_000).map { $0 },
+                updated_at: recordUpdatedAt,
+                sync_pending: rec.sync_pending ?? false,
+                synced_at: rec.synced_at ?? 0
+            )
+            state.history[sid] = merged
+            applied.append(sid)
+        }
+
+        if !applied.isEmpty {
+            pruneHistory()
+            try saveToDisk()
+        }
+        return applied
+    }
+
+    @discardableResult
+    public func markProgressSynced(
+        _ items: [WatchProgressRecord],
+        syncedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> [String] {
+        guard !items.isEmpty else { return [] }
+        var marked: [String] = []
+        for item in items {
+            let sid = item.series_id
+            guard var current = state.history[sid] else { continue }
+            if item.updated_at > 0 && current.updated_at > item.updated_at {
+                continue
+            }
+            current.sync_pending = false
+            current.synced_at = syncedAtMs
+            state.history[sid] = current
+            marked.append(sid)
+        }
+        if !marked.isEmpty {
+            try saveToDisk()
+        }
+        return marked
+    }
+
+    private static func isValidVid(_ id: String) -> Bool {
+        id.count >= 6 && id.count <= 30 && id.allSatisfy { $0.isASCII && $0.isNumber }
     }
 
     // MARK: - Mutations

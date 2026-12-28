@@ -104,7 +104,12 @@ final class DualSlotPlayerController: ObservableObject {
 
     func teardown() {
         isTornDown = true
-        persistProgressNow()
+        persistProgressNow(force: true)
+        if let env {
+            Task {
+                await env.service.progressSync.flushPending()
+            }
+        }
         loadTask?.cancel()
         episodeTask?.cancel()
         standbyPreloadTask?.cancel()
@@ -159,10 +164,23 @@ final class DualSlotPlayerController: ObservableObject {
         loadTask = Task {
             do {
                 async let detailFetch = env.service.appSource.fetchSeriesDetail(seriesId: seriesId)
-                async let savedFetch = env.service.userStore.progress(for: seriesId)
+                // Fast cloud progress check (capped at 600ms) in parallel with detail fetch
+                async let cloudSyncCheck: Void = {
+                    await withTaskGroup(of: Void.self) { group in
+                        group.addTask {
+                            await env.service.progressSync.syncForSeriesOpen(seriesId: seriesId)
+                        }
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: 600_000_000)
+                        }
+                        await group.next()
+                        group.cancelAll()
+                    }
+                }()
 
                 let detail = try await detailFetch
-                let saved = await savedFetch
+                await cloudSyncCheck
+                let saved = await env.service.userStore.progress(for: seriesId)
                 guard !Task.isCancelled else { return }
 
                 self.seriesDetail = detail
@@ -597,7 +615,7 @@ final class DualSlotPlayerController: ObservableObject {
         let dur = duration
 
         Task {
-            _ = try? await env.service.userStore.updateProgress(
+            if let saved = try? await env.service.userStore.updateProgress(
                 seriesId: sid,
                 seriesTitle: title,
                 cover: cover,
@@ -606,7 +624,9 @@ final class DualSlotPlayerController: ObservableObject {
                 vid: vid,
                 positionSec: pos,
                 durationSec: dur
-            )
+            ) {
+                await env.service.progressSync.onLocalProgressSaved(saved, immediate: force)
+            }
             await env.refreshUserData()
         }
     }

@@ -23,7 +23,15 @@ struct HongguoPlayerApp: App {
                         Task {
                             await env.service.handleEnterForeground()
                         }
+                    } else if newPhase == .background {
+                        Task {
+                            await env.service.progressSync.flushPending()
+                        }
                     }
+                }
+                .sheet(isPresented: $env.showLoginSheet) {
+                    AccountLoginSheet()
+                        .environmentObject(env)
                 }
                 .fullScreenCover(item: $env.activePlaybackRequest) { request in
                     ImmersivePlayerView(request: request)

@@ -30,6 +30,8 @@ struct SettingsView: View {
     @State private var diagnostics: DeviceDiagnostics?
     @State private var isRotatingDevice = false
     @State private var isClearingCache = false
+    @State private var isSyncingNow = false
+    @State private var showLogoutConfirm = false
 
     @State private var exportDocument = UserDataJSONDocument()
     @State private var isExporting = false
@@ -45,6 +47,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                accountSyncSection
                 deviceSection
                 playbackPrefsSection
                 danmakuPrefsSection
@@ -56,6 +59,15 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .task {
                 await reloadDiagnostics()
+                await env.refreshAccountAndSyncStatus()
+            }
+            .confirmationDialog("退出红果账号？", isPresented: $showLogoutConfirm, titleVisibility: .visible) {
+                Button("退出登录", role: .destructive) {
+                    Task { await env.logoutAccount() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("退出后将清除本机 Keychain 中的红果登录态，但已同步到本地的观看历史与收藏会完整保留。")
             }
             .fileExporter(
                 isPresented: $isExporting,
@@ -81,6 +93,151 @@ struct SettingsView: View {
                 Button("确定", role: .cancel) {}
             } message: {
                 Text(alertMessage)
+            }
+        }
+    }
+
+    // MARK: - Hongguo Account & Cloud Sync
+
+    private var accountSyncSection: some View {
+        Section {
+            if env.accountStatus.loggedIn {
+                HStack(spacing: 12) {
+                    if let avatarStr = env.accountStatus.user?.avatar, let url = URL(string: avatarStr), !avatarStr.isEmpty {
+                        AsyncImage(url: url) { img in
+                            img.resizable().scaledToFill()
+                        } placeholder: {
+                            Image(systemName: "person.crop.circle.fill")
+                                .resizable()
+                                .foregroundColor(Theme.accent)
+                        }
+                        .frame(width: 44, height: 44)
+                        .clipShape(Circle())
+                    } else {
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.system(size: 40))
+                            .foregroundColor(Theme.accent)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        let name = env.accountStatus.user?.name ?? ""
+                        Text(name.isEmpty ? "已登录红果账号" : name)
+                            .font(.headline)
+                        if let uid = env.accountStatus.user?.userId, !uid.isEmpty {
+                            Text("ID: \(uid)")
+                                .font(.caption.monospaced())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Spacer()
+
+                    if env.accountStatus.expired || env.syncStatus.needRelogin {
+                        Text("需重登")
+                            .font(.caption2.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.orange, in: Capsule())
+                    } else {
+                        Text("已连接")
+                            .font(.caption2.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.green, in: Capsule())
+                    }
+                }
+                .padding(.vertical, 4)
+
+                if env.syncStatus.lastSyncAtMs > 0 {
+                    let date = Date(timeIntervalSince1970: Double(env.syncStatus.lastSyncAtMs) / 1000.0)
+                    LabeledContent("上次云端同步") {
+                        Text(date, style: .relative)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                if env.syncStatus.pendingCount > 0 {
+                    LabeledContent("待上传进度", value: "\(env.syncStatus.pendingCount) 部")
+                }
+                if !env.syncStatus.lastError.isEmpty {
+                    Text(env.syncStatus.lastError)
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                } else if !env.syncStatus.lastNotice.isEmpty {
+                    Text(env.syncStatus.lastNotice)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                Button {
+                    triggerManualSync()
+                } label: {
+                    HStack {
+                        if isSyncingNow || env.syncStatus.syncing {
+                            ProgressView().padding(.trailing, 4)
+                        }
+                        Label(
+                            (isSyncingNow || env.syncStatus.syncing) ? "正在双向同步..." : "立即同步云端历史",
+                            systemImage: "arrow.triangle.2.circlepath"
+                        )
+                    }
+                }
+                .disabled(isSyncingNow || env.syncStatus.syncing)
+
+                if env.accountStatus.expired || env.syncStatus.needRelogin {
+                    Button {
+                        env.showLoginSheet = true
+                    } label: {
+                        Label("重新登录红果账号", systemImage: "person.badge.key")
+                    }
+                }
+
+                Button(role: .destructive) {
+                    showLogoutConfirm = true
+                } label: {
+                    Label("退出红果账号", systemImage: "rectangle.portrait.and.arrow.right")
+                }
+            } else {
+                Button {
+                    env.showLoginSheet = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "person.crop.circle.badge.plus")
+                            .font(.title2)
+                            .foregroundColor(Theme.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("登录红果账号")
+                                .font(.headline)
+                                .foregroundColor(.primary)
+                            Text("支持本机手机号验证码登录或红果 App 扫码登录")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        } header: {
+            Text("红果账号与云端历史同步")
+        } footer: {
+            Text("登录凭证安全存储在 iOS Keychain 中，并与匿名播放设备严格隔离。看剧时会自动双向同步观看历史与播放进度。")
+        }
+    }
+
+    private func triggerManualSync() {
+        isSyncingNow = true
+        Task {
+            let outcome = await env.syncNow(mode: "auto")
+            isSyncingNow = false
+            if outcome.needRelogin {
+                presentAlert(title: "登录态已失效", message: "请重新登录红果账号后再同步。")
+            } else if !outcome.notice.isEmpty {
+                presentAlert(title: outcome.success ? "同步完成" : "同步提示", message: outcome.notice)
             }
         }
     }

@@ -14,6 +14,7 @@ struct BookshelfView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var segment: Segment = .history
     @State private var showClearHistoryConfirm = false
+    @State private var isSyncing = false
 
     private var favColumns: [GridItem] {
         let count = sizeClass == .regular ? 4 : 2
@@ -44,10 +45,28 @@ struct BookshelfView: View {
             .navigationTitle("书架")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if segment == .history && !env.history.isEmpty {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("清空", role: .destructive) {
-                            showClearHistoryConfirm = true
+                if segment == .history {
+                    ToolbarItemGroup(placement: .navigationBarTrailing) {
+                        if env.accountStatus.loggedIn {
+                            Button {
+                                isSyncing = true
+                                Task {
+                                    _ = await env.syncNow(mode: "auto")
+                                    isSyncing = false
+                                }
+                            } label: {
+                                if isSyncing || env.syncStatus.syncing {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                }
+                            }
+                            .disabled(isSyncing || env.syncStatus.syncing)
+                        }
+                        if !env.history.isEmpty {
+                            Button("清空", role: .destructive) {
+                                showClearHistoryConfirm = true
+                            }
                         }
                     }
                 }
@@ -62,48 +81,85 @@ struct BookshelfView: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("删除记录会写入墓碑时间戳，导出数据后可与桌面端同步删除。")
+                Text("删除记录会写入墓碑时间戳，导出数据或云端同步时可防止已删记录复活。")
             }
         }
         .task {
             await env.refreshUserData()
+            await env.syncForHistoryView()
         }
     }
 
     @ViewBuilder
     private var historyContent: some View {
-        if env.history.isEmpty {
-            EmptyStateView(
-                systemImage: "clock.arrow.circlepath",
-                title: "还没有观看记录",
-                subtitle: "在剧场或搜索中打开任意短剧，播放进度会自动保存在这里"
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            List {
-                ForEach(env.history) { record in
-                    Button {
-                        env.openDrama(
-                            seriesId: record.series_id,
-                            title: record.series_title,
-                            cover: record.cover,
-                            episodeIndex: record.episode_index,
-                            positionSec: record.position_sec
-                        )
-                    } label: {
-                        historyRow(record)
+        VStack(spacing: 0) {
+            if !env.accountStatus.loggedIn {
+                Button {
+                    env.showLoginSheet = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "icloud.and.arrow.down")
+                            .foregroundColor(Theme.accent)
+                        Text("登录红果账号，自动双向同步云端观看历史")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Text("去登录")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Theme.accent, in: Capsule())
                     }
-                    .buttonStyle(.plain)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
-                            Task { await env.removeHistoryItem(record.series_id) }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.secondary.opacity(0.12))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if env.history.isEmpty {
+                EmptyStateView(
+                    systemImage: "clock.arrow.circlepath",
+                    title: "还没有观看记录",
+                    subtitle: env.accountStatus.loggedIn
+                        ? "下拉刷新可立即拉取云端观看记录，或在剧场打开任意短剧"
+                        : "登录后可自动同步红果云端观看历史，或直接打开短剧本地记录"
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    ForEach(env.history) { record in
+                        Button {
+                            env.openDrama(
+                                seriesId: record.series_id,
+                                title: record.series_title,
+                                cover: record.cover,
+                                episodeIndex: record.episode_index,
+                                positionSec: record.position_sec
+                            )
                         } label: {
-                            Label("删除", systemImage: "trash")
+                            historyRow(record)
+                        }
+                        .buttonStyle(.plain)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                Task { await env.removeHistoryItem(record.series_id) }
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
                         }
                     }
                 }
+                .listStyle(.plain)
+                .refreshable {
+                    if env.accountStatus.loggedIn {
+                        _ = await env.syncNow(mode: "auto")
+                    } else {
+                        await env.refreshUserData()
+                    }
+                }
             }
-            .listStyle(.plain)
         }
     }
 
