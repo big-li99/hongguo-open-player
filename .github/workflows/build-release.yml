@@ -130,6 +130,58 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-ios:
+    name: Build Native App (iOS arm64 Unsigned IPA)
+    needs: prep
+    if: ${{ needs.prep.outputs.should_release == 'true' }}
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run HongguoCore Swift unit tests
+        working-directory: ios/Packages/HongguoCore
+        run: swift test --parallel
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project from ios/project.yml
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build HongguoPlayer (Release, generic iOS arm64, unsigned)
+        run: |
+          xcodebuild build \
+            -project ios/HongguoPlayer.xcodeproj \
+            -scheme HongguoPlayer \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            MARKETING_VERSION="${{ needs.prep.outputs.raw_version }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build/ios"
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/ios/HongguoPlayer.app"
+          test -d "$APP_PATH"
+          IPA_NAME="hongguo-open-player-${{ needs.prep.outputs.raw_version }}-ios-unsigned.ipa"
+          rm -rf Payload "$IPA_NAME"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr "$IPA_NAME" Payload
+          ls -lh "$IPA_NAME"
+
+      - name: Upload iOS unsigned IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-ios-arm64
+          path: hongguo-open-player-*-ios-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 1
+
   build-update:
     name: Build Hot-Update Bundle (app.asar.gz)
     needs: prep
@@ -173,8 +225,8 @@ jobs:
 
   release:
     name: Create or Update GitHub Release
-    needs: [prep, build, build-update]
-    if: ${{ !cancelled() && needs.prep.result == 'success' && needs.prep.outputs.should_release == 'true' && needs.build.result == 'success' && needs.build-update.result == 'success' }}
+    needs: [prep, build, build-ios, build-update]
+    if: ${{ !cancelled() && needs.prep.result == 'success' && needs.prep.outputs.should_release == 'true' && needs.build.result == 'success' && needs.build-ios.result == 'success' && needs.build-update.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -199,25 +251,27 @@ jobs:
         with:
           tag_name: ${{ needs.prep.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: "红果开源播放器 macOS (Apple Silicon) 原生桌面版 ${{ needs.prep.outputs.tag }}"
+          name: "红果开源播放器 macOS & iOS 原生版 ${{ needs.prep.outputs.tag }}"
           draft: false
           prerelease: false
           generate_release_notes: true
           body: |
-            ### 🎬 红果开源播放器 macOS (Apple Silicon) 原生桌面版 ${{ needs.prep.outputs.tag }}
+            ### 🎬 红果开源播放器 macOS & iOS 原生版 ${{ needs.prep.outputs.tag }}
 
-            专为 macOS Apple Silicon (M 系列芯片) 打造的原生桌面应用，开箱即用，无需打开任何网页浏览器。
+            专为 macOS Apple Silicon 与 iOS（iOS 16+）打造的原生双端播放器，开箱即用、独立运行。
 
             #### ✨ 核心特性：
-            - 🖥️ **macOS Apple Silicon 原生应用**：专为 M1/M2/M3/M4 芯片优化，内置热更新支持；
-            - 🍿 **全集免费秒播**：免手机登录，突破网页试看限制，整部 80~100+ 集无缝畅播；
-            - ⚡ **MP4 CENC 实时流式解密**：原生级内存实时解密与 8 路并发 Range 下载加速，极速起播；
-            - 🎬 **沉浸式竖屏影院**：专为短剧定制的 9:16 沉浸比例，键盘 ↑/↓ 秒切集数，空格暂停，左右快进；
-            - 💾 **观影进度记忆**：自动记录各剧集播放进度，支持剧目收藏与分类检索。
+            - 🖥️ **macOS Apple Silicon 原生桌面版**：专为 M 系列芯片优化，内置热更新支持；
+            - 📱 **iOS 原生客户端（SwiftUI + AVPlayer）**：完全脱离电脑独立运行，支持 9:16 沉浸式上下滑切集、下一集双槽预加载秒切、官方实时弹幕与 iOS Keychain 安全存储；
+            - ☁️ **红果账号登录与云端同步**：支持手机网页验证码 / 扫码登录，观看历史与播放进度自动双向同步（并与匿名播放设备严格隔离）；
+            - 🍿 **全集免费秒播**：免登录看剧，突破网页试看限制，整部 80~100+ 集无缝畅播；
+            - ⚡ **MP4 CENC 实时流式解密**：原生级内存实时解密与 Range 流式加载，极速起播。
 
             #### 📥 下载安装方式：
             - **macOS (Apple Silicon M1/M2/M3/M4)**：
               - 安装镜像：下载 `hongguo-open-player-*-mac-arm64.dmg`，双击拖入 `Applications` 即可。
               - 免安装 ZIP：下载 `hongguo-open-player-*-mac-arm64.zip`，解压后直接运行。
+            - **iOS (iOS 16.0+)**：
+              - 无签名安装包：下载 `hongguo-open-player-*-ios-unsigned.ipa`，使用 Sideloadly / SideStore / AltStore 或 TrollStore（巨魔）侧载安装，或拉取源码通过 Xcode 直接安装到真机。
           files: |
             release-assets/*
