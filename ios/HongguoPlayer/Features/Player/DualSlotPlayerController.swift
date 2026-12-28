@@ -1,0 +1,623 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+import AVFoundation
+import Combine
+import Foundation
+import HongguoCore
+import SwiftUI
+
+@MainActor
+final class DualSlotPlayerController: ObservableObject {
+    let slotA = AVPlayer()
+    let slotB = AVPlayer()
+
+    @Published var activeSlot: Int = 0
+    @Published var seriesDetail: SeriesDetail?
+    @Published var relatedSeasons: [RelatedSeason] = []
+    @Published var currentEpisodeIndex: Int = 0
+    @Published var currentStream: PreparedStream?
+
+    @Published var isLoadingDetail: Bool = false
+    @Published var isLoadingEpisode: Bool = false
+    @Published var errorMessage: String?
+    @Published var isByteVC2Error: Bool = false
+
+    @Published var isPlaying: Bool = false
+    @Published var isBuffering: Bool = false
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+
+    @Published var playbackRate: Float = 1.0
+    @Published var isLongPressBoostActive: Bool = false
+    @Published var fitMode: String = "cover"
+    @Published var autoNextEpisode: Bool = true
+
+    @Published var danmakuItems: [DanmakuItem] = []
+    @Published var danmakuRevision: Int = 0
+    @Published var watchedIndexes: Set<Int> = []
+    @Published var toastMessage: String?
+
+    var activePlayer: AVPlayer { activeSlot == 0 ? slotA : slotB }
+    var standbyPlayer: AVPlayer { activeSlot == 0 ? slotB : slotA }
+
+    var currentEpisode: EpisodeItem? {
+        guard let detail = seriesDetail,
+              currentEpisodeIndex >= 0,
+              currentEpisodeIndex < detail.episodes.count else { return nil }
+        return detail.episodes[currentEpisodeIndex]
+    }
+
+    var effectiveRate: Float {
+        isLongPressBoostActive ? 2.0 : playbackRate
+    }
+
+    private weak var env: AppEnvironment?
+    private var loadTask: Task<Void, Never>?
+    private var episodeTask: Task<Void, Never>?
+    private var standbyPreloadTask: Task<Void, Never>?
+    private var danmakuTask: Task<Void, Never>?
+    private var seasonsTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
+
+    private var standbyPreparedVid: String?
+    private var standbyPreparedStream: PreparedStream?
+
+    private var timeObserverToken: Any?
+    private weak var timeObserverPlayer: AVPlayer?
+    private var endObserver: NSObjectProtocol?
+    private var statusObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
+
+    private var lastSavedPositionSec: Double = -10
+    private var lastSavedAt: Date = .distantPast
+    private var isTornDown: Bool = false
+
+    init() {
+        slotA.automaticallyWaitsToMinimizeStalling = true
+        slotB.automaticallyWaitsToMinimizeStalling = true
+    }
+
+    // MARK: - Lifecycle
+
+    func start(request: PlaybackLaunchRequest, env: AppEnvironment) {
+        self.env = env
+        syncPreferences(from: env.preferences)
+        loadSeries(
+            seriesId: request.seriesId,
+            fallbackTitle: request.seriesTitle,
+            fallbackCover: request.cover,
+            requestedEpisodeIndex: request.startEpisodeIndex,
+            requestedPositionSec: request.startPositionSec
+        )
+    }
+
+    func syncPreferences(from prefs: PlayerPreferences) {
+        if let rateStr = prefs.playbackRate, let r = Float(rateStr), r >= 0.5 && r <= 3.0 {
+            playbackRate = r
+        }
+        fitMode = prefs.fitMode ?? "cover"
+        autoNextEpisode = prefs.autoNextEpisode ?? true
+        if isPlaying {
+            activePlayer.rate = effectiveRate
+        }
+    }
+
+    func teardown() {
+        isTornDown = true
+        persistProgressNow()
+        loadTask?.cancel()
+        episodeTask?.cancel()
+        standbyPreloadTask?.cancel()
+        danmakuTask?.cancel()
+        seasonsTask?.cancel()
+        toastTask?.cancel()
+        detachActiveObservers()
+        slotA.pause()
+        slotB.pause()
+        slotA.replaceCurrentItem(with: nil)
+        slotB.replaceCurrentItem(with: nil)
+        standbyPreparedVid = nil
+        standbyPreparedStream = nil
+    }
+
+    func handleEnterForeground() {
+        guard !isTornDown, let env else { return }
+        Task {
+            await env.service.handleEnterForeground()
+            let failed = activePlayer.currentItem?.status == .failed || activePlayer.error != nil
+            if failed {
+                let resumePos = currentTime
+                showToast("已恢复本地媒体通道，正在续播...")
+                playEpisode(at: currentEpisodeIndex, startPosition: resumePos, forceRefresh: true)
+            }
+        }
+    }
+
+    // MARK: - Series & Season Loading
+
+    func loadSeries(
+        seriesId: String,
+        fallbackTitle: String = "",
+        fallbackCover: String = "",
+        requestedEpisodeIndex: Int? = nil,
+        requestedPositionSec: Double? = nil
+    ) {
+        guard let env else { return }
+        persistProgressNow()
+        loadTask?.cancel()
+        episodeTask?.cancel()
+        standbyPreloadTask?.cancel()
+        danmakuTask?.cancel()
+        seasonsTask?.cancel()
+        clearStandby()
+
+        isLoadingDetail = true
+        isLoadingEpisode = false
+        errorMessage = nil
+        isByteVC2Error = false
+
+        loadTask = Task {
+            do {
+                async let detailFetch = env.service.appSource.fetchSeriesDetail(seriesId: seriesId)
+                async let savedFetch = env.service.userStore.progress(for: seriesId)
+
+                let detail = try await detailFetch
+                let saved = await savedFetch
+                guard !Task.isCancelled else { return }
+
+                self.seriesDetail = detail
+                self.watchedIndexes = Set(saved?.watched_indexes ?? [])
+                self.isLoadingDetail = false
+
+                guard !detail.episodes.isEmpty else {
+                    self.errorMessage = "该剧集暂无可播放的分集"
+                    return
+                }
+
+                // Determine initial episode & resume position
+                let targetEpNumber = requestedEpisodeIndex ?? saved?.episode_index ?? detail.episodes[0].vidIndex
+                let arrayIdx = detail.episodes.firstIndex { $0.vidIndex == targetEpNumber }
+                    ?? max(0, min(detail.episodes.count - 1, targetEpNumber - 1))
+
+                let resumePos: Double?
+                if let explicitPos = requestedPositionSec {
+                    resumePos = explicitPos
+                } else if requestedEpisodeIndex == nil,
+                          let saved,
+                          saved.episode_index == detail.episodes[arrayIdx].vidIndex,
+                          saved.position_sec > 2,
+                          (saved.duration_sec <= 0 || saved.position_sec < saved.duration_sec - 4) {
+                    resumePos = saved.position_sec
+                } else {
+                    resumePos = nil
+                }
+
+                self.playEpisode(at: arrayIdx, startPosition: resumePos, forceRefresh: false)
+
+                // Fetch multi-season siblings in background
+                self.seasonsTask = Task {
+                    let seasons = await env.service.fetchRelatedSeasons(for: detail)
+                    guard !Task.isCancelled else { return }
+                    self.relatedSeasons = seasons
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isLoadingDetail = false
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func switchSeason(_ season: RelatedSeason) {
+        guard season.seriesId != seriesDetail?.seriesId else { return }
+        showToast("切换到 \(season.seasonLabel)")
+        loadSeries(seriesId: season.seriesId, fallbackTitle: season.seriesTitle, fallbackCover: season.cover)
+    }
+
+    // MARK: - Episode Playback & Standby Dual-Slot Swap
+
+    func playEpisode(at index: Int, startPosition: Double? = nil, forceRefresh: Bool = false) {
+        guard let env, let detail = seriesDetail,
+              index >= 0, index < detail.episodes.count else { return }
+
+        if currentEpisode != nil {
+            persistProgressNow()
+        }
+
+        episodeTask?.cancel()
+        standbyPreloadTask?.cancel()
+        danmakuTask?.cancel()
+
+        let ep = detail.episodes[index]
+        currentEpisodeIndex = index
+        watchedIndexes.insert(ep.vidIndex)
+        errorMessage = nil
+        isByteVC2Error = false
+        currentTime = startPosition ?? 0
+        danmakuItems = []
+        danmakuRevision += 1
+        lastSavedPositionSec = -10
+
+        // Fetch danmaku in background
+        loadDanmaku(seriesId: detail.seriesId, vid: ep.vid)
+
+        // Fast-path: instant dual-slot swap if standby slot already buffered this episode!
+        if !forceRefresh,
+           startPosition == nil,
+           standbyPreparedVid == ep.vid,
+           let readyStream = standbyPreparedStream,
+           let standbyItem = standbyPlayer.currentItem,
+           standbyItem.status != .failed {
+            CoreLogger.shared.info("Player", "双槽秒切命中第 \(ep.vidIndex) 集 (\(ep.vid))")
+            performStandbySwap(stream: readyStream)
+            preloadNextEpisode()
+            return
+        }
+
+        // Standard path: prepare stream via HongguoService and play on active slot
+        clearStandby()
+        isLoadingEpisode = true
+        isBuffering = true
+        activePlayer.pause()
+
+        let nextVids = collectFollowingVids(from: index, in: detail.episodes)
+
+        episodeTask = Task {
+            do {
+                let stream = try await env.service.prepareStream(
+                    vid: ep.vid,
+                    nextVids: nextVids,
+                    refresh: forceRefresh
+                )
+                guard !Task.isCancelled else { return }
+
+                let item = AVPlayerItem(url: stream.localURL)
+                item.preferredForwardBufferDuration = 12
+
+                self.detachActiveObservers()
+                self.activePlayer.isMuted = false
+                self.activePlayer.replaceCurrentItem(with: item)
+                self.currentStream = stream
+                if stream.duration > 0 {
+                    self.duration = stream.duration
+                }
+                self.attachActiveObservers(to: self.activePlayer, item: item)
+
+                if let seekSec = startPosition, seekSec > 1 {
+                    let target = CMTime(seconds: seekSec, preferredTimescale: 600)
+                    _ = await self.activePlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                    self.currentTime = seekSec
+                }
+
+                self.isLoadingEpisode = false
+                self.activePlayer.playImmediately(atRate: self.effectiveRate)
+                self.isPlaying = true
+                self.persistProgressNow(force: true)
+                self.preloadNextEpisode()
+            } catch let appErr as AppSourceError {
+                guard !Task.isCancelled else { return }
+                self.isLoadingEpisode = false
+                self.isBuffering = false
+                self.isPlaying = false
+                if case .unsupportedByteVC2 = appErr {
+                    self.isByteVC2Error = true
+                }
+                self.errorMessage = appErr.localizedDescription
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isLoadingEpisode = false
+                self.isBuffering = false
+                self.isPlaying = false
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func performStandbySwap(stream: PreparedStream) {
+        let oldPlayer = activePlayer
+        detachActiveObservers()
+        oldPlayer.pause()
+        oldPlayer.replaceCurrentItem(with: nil)
+
+        activeSlot = activeSlot == 0 ? 1 : 0
+        standbyPreparedVid = nil
+        standbyPreparedStream = nil
+
+        let newActive = activePlayer
+        newActive.isMuted = false
+        currentStream = stream
+        if stream.duration > 0 {
+            duration = stream.duration
+        }
+        isLoadingEpisode = false
+        isBuffering = false
+
+        if let item = newActive.currentItem {
+            attachActiveObservers(to: newActive, item: item)
+        }
+        newActive.playImmediately(atRate: effectiveRate)
+        isPlaying = true
+        persistProgressNow(force: true)
+    }
+
+    private func preloadNextEpisode() {
+        guard let env, let detail = seriesDetail else { return }
+        let nextIndex = currentEpisodeIndex + 1
+        guard nextIndex < detail.episodes.count else { return }
+
+        let nextEp = detail.episodes[nextIndex]
+        if standbyPreparedVid == nextEp.vid { return }
+
+        let followingVids = collectFollowingVids(from: nextIndex, in: detail.episodes)
+        standbyPreloadTask?.cancel()
+        standbyPreloadTask = Task {
+            // Brief yield so current episode's initial media ranges get top bandwidth priority
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled else { return }
+
+            do {
+                let stream = try await env.service.prepareStream(
+                    vid: nextEp.vid,
+                    nextVids: followingVids,
+                    refresh: false
+                )
+                guard !Task.isCancelled else { return }
+                let item = AVPlayerItem(url: stream.localURL)
+                item.preferredForwardBufferDuration = 8
+                self.standbyPlayer.isMuted = true
+                self.standbyPlayer.pause()
+                self.standbyPlayer.replaceCurrentItem(with: item)
+                self.standbyPreparedVid = nextEp.vid
+                self.standbyPreparedStream = stream
+                CoreLogger.shared.debug("Player", "Standby 槽已静默缓冲第 \(nextEp.vidIndex) 集")
+            } catch {
+                CoreLogger.shared.debug("Player", "下一集预加载跳过: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func clearStandby() {
+        standbyPreloadTask?.cancel()
+        standbyPlayer.pause()
+        standbyPlayer.replaceCurrentItem(with: nil)
+        standbyPreparedVid = nil
+        standbyPreparedStream = nil
+    }
+
+    private func collectFollowingVids(from index: Int, in episodes: [EpisodeItem]) -> [String] {
+        var result: [String] = []
+        let upper = min(episodes.count, index + 4)
+        if index + 1 < upper {
+            for i in (index + 1)..<upper {
+                result.append(episodes[i].vid)
+            }
+        }
+        return result
+    }
+
+    // MARK: - Playback Controls
+
+    func togglePlayPause() {
+        if isPlaying {
+            activePlayer.pause()
+            isPlaying = false
+            persistProgressNow(force: true)
+        } else {
+            if duration > 0 && currentTime >= duration - 0.5 {
+                seek(to: 0)
+            }
+            activePlayer.playImmediately(atRate: effectiveRate)
+            isPlaying = true
+        }
+    }
+
+    func seek(to seconds: Double) {
+        let clamped = max(0, min(duration > 0 ? duration : seconds, seconds))
+        currentTime = clamped
+        danmakuRevision += 1
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        activePlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                self?.persistProgressNow(force: true)
+            }
+        }
+    }
+
+    func nextEpisode() -> Bool {
+        guard let detail = seriesDetail, currentEpisodeIndex + 1 < detail.episodes.count else {
+            showToast("已是最后一集")
+            return false
+        }
+        playEpisode(at: currentEpisodeIndex + 1)
+        return true
+    }
+
+    func previousEpisode() -> Bool {
+        guard currentEpisodeIndex > 0 else {
+            showToast("已是第一集")
+            return false
+        }
+        playEpisode(at: currentEpisodeIndex - 1)
+        return true
+    }
+
+    func setPlaybackRate(_ rate: Float) {
+        playbackRate = rate
+        if isPlaying {
+            activePlayer.rate = effectiveRate
+        }
+        let formatted = rate == floor(rate) ? String(format: "%.1f", rate) : String(format: "%g", rate)
+        env?.updatePreferences { $0.playbackRate = formatted }
+        showToast("倍速 \(formatted)x")
+    }
+
+    func setLongPressBoost(_ active: Bool) {
+        guard isLongPressBoostActive != active else { return }
+        isLongPressBoostActive = active
+        if isPlaying {
+            activePlayer.rate = effectiveRate
+        }
+    }
+
+    func toggleFitMode() {
+        fitMode = (fitMode == "cover") ? "contain" : "cover"
+        env?.updatePreferences { $0.fitMode = self.fitMode }
+        showToast(fitMode == "cover" ? "铺满屏幕" : "完整适应")
+    }
+
+    func toggleAutoNext() {
+        autoNextEpisode.toggle()
+        env?.updatePreferences { $0.autoNextEpisode = self.autoNextEpisode }
+        showToast(autoNextEpisode ? "已开启自动连播" : "已关闭自动连播")
+    }
+
+    func retryCurrentEpisode() {
+        if seriesDetail == nil { return }
+        playEpisode(at: currentEpisodeIndex, startPosition: currentTime > 2 ? currentTime : nil, forceRefresh: true)
+    }
+
+    // MARK: - Danmaku
+
+    private func loadDanmaku(seriesId: String, vid: String) {
+        guard let env else { return }
+        danmakuTask?.cancel()
+        danmakuTask = Task {
+            let res = await env.service.danmaku.fetchDanmaku(seriesId: seriesId, vid: vid)
+            guard !Task.isCancelled else { return }
+            self.danmakuItems = res.items
+            self.danmakuRevision += 1
+        }
+    }
+
+    // MARK: - Observers & Progress Persistence
+
+    private func attachActiveObservers(to player: AVPlayer, item: AVPlayerItem) {
+        detachActiveObservers()
+
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserverPlayer = player
+        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor in
+                guard let self else { return }
+                let secs = time.seconds
+                if secs.isFinite && secs >= 0 {
+                    self.currentTime = secs
+                }
+                let itemDur = player.currentItem?.duration.seconds ?? 0
+                if itemDur.isFinite && itemDur > 0 {
+                    self.duration = itemDur
+                }
+                self.persistProgressIfNeeded()
+            }
+        }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isPlaying = false
+                self.persistProgressNow(force: true)
+                if self.autoNextEpisode,
+                   let detail = self.seriesDetail,
+                   self.currentEpisodeIndex + 1 < detail.episodes.count {
+                    self.playEpisode(at: self.currentEpisodeIndex + 1)
+                }
+            }
+        }
+
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if observed.status == .failed {
+                    self.isBuffering = false
+                    self.isPlaying = false
+                    self.errorMessage = observed.error?.localizedDescription ?? "视频解码或播放失败"
+                }
+            }
+        }
+
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observed, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                switch observed.timeControlStatus {
+                case .waitingToPlayAtSpecifiedRate:
+                    self.isBuffering = true
+                case .playing:
+                    self.isBuffering = false
+                    self.isPlaying = true
+                case .paused:
+                    self.isBuffering = false
+                    self.isPlaying = false
+                @unknown default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func detachActiveObservers() {
+        if let token = timeObserverToken, let player = timeObserverPlayer {
+            player.removeTimeObserver(token)
+        }
+        timeObserverToken = nil
+        timeObserverPlayer = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = nil
+        statusObservation?.invalidate()
+        statusObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
+    }
+
+    private func persistProgressIfNeeded() {
+        let now = Date()
+        if now.timeIntervalSince(lastSavedAt) >= 5.0 && abs(currentTime - lastSavedPositionSec) >= 1.0 {
+            persistProgressNow(force: false)
+        }
+    }
+
+    func persistProgressNow(force: Bool = true) {
+        guard let env, let detail = seriesDetail, let ep = currentEpisode else { return }
+        if !force && currentTime <= 0 { return }
+        lastSavedAt = Date()
+        lastSavedPositionSec = currentTime
+
+        let sid = detail.seriesId
+        let title = detail.seriesTitle
+        let cover = detail.cover
+        let epIdx = ep.vidIndex
+        let total = max(detail.total, detail.episodes.count)
+        let vid = ep.vid
+        let pos = currentTime
+        let dur = duration
+
+        Task {
+            _ = try? await env.service.userStore.updateProgress(
+                seriesId: sid,
+                seriesTitle: title,
+                cover: cover,
+                episodeIndex: epIdx,
+                episodeCount: total,
+                vid: vid,
+                positionSec: pos,
+                durationSec: dur
+            )
+            await env.refreshUserData()
+        }
+    }
+
+    func showToast(_ message: String) {
+        toastTask?.cancel()
+        toastMessage = message
+        toastTask = Task {
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            self.toastMessage = nil
+        }
+    }
+}

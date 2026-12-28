@@ -9,6 +9,12 @@ data/*.bak
 .DS_Store
 *.log
 *.apk
+*.ipa
+build/ios/
+Payload/
+ios/HongguoPlayer.xcodeproj/
+ios/Packages/HongguoCore/.build/
+ios/Packages/HongguoCore/.swiftpm/
 
 # 本地审计与审查记录
 /reviews/

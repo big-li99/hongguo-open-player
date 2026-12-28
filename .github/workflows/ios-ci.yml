@@ -8,11 +8,13 @@ on:
     paths:
       - 'ios/**'
       - 'scripts/generate-ios-golden-vectors.js'
+      - 'scripts/build-ios-icons.sh'
       - '.github/workflows/ios-ci.yml'
   pull_request:
     paths:
       - 'ios/**'
       - 'scripts/generate-ios-golden-vectors.js'
+      - 'scripts/build-ios-icons.sh'
       - '.github/workflows/ios-ci.yml'
   workflow_dispatch:
 
@@ -21,9 +23,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  hongguo-core:
-    name: Build & Test HongguoCore (macOS test + iOS arm64 SDK build)
-    runs-on: macos-26
+  ios-build-and-test:
+    name: Test HongguoCore & Build Unsigned iOS IPA
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -44,3 +46,40 @@ jobs:
             -scheme HongguoCore \
             -destination 'generic/platform=iOS' \
             CODE_SIGNING_ALLOWED=NO
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project from ios/project.yml
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build HongguoPlayer (Release, generic iOS arm64, unsigned)
+        run: |
+          xcodebuild build \
+            -project ios/HongguoPlayer.xcodeproj \
+            -scheme HongguoPlayer \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build/ios"
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/ios/HongguoPlayer.app"
+          test -d "$APP_PATH"
+          rm -rf Payload hongguo-open-player-ios-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr hongguo-open-player-ios-unsigned.ipa Payload
+          ls -lh hongguo-open-player-ios-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: hongguo-open-player-ios-unsigned-ipa
+          path: hongguo-open-player-ios-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14

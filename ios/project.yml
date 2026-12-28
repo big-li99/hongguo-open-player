@@ -1,0 +1,75 @@
+name: HongguoPlayer
+options:
+  bundleIdPrefix: com.bigli99.hongguo
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+
+packages:
+  HongguoCore:
+    path: Packages/HongguoCore
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: false
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    MARKETING_VERSION: "1.17.2"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  HongguoPlayer:
+    type: application
+    platform: iOS
+    sources:
+      - path: HongguoPlayer
+        excludes:
+          - "**/*.md"
+    dependencies:
+      - package: HongguoCore
+        product: HongguoCore
+    settings:
+      base:
+        PRODUCT_NAME: HongguoPlayer
+        PRODUCT_BUNDLE_IDENTIFIER: com.bigli99.hongguo.openplayer
+        INFOPLIST_FILE: HongguoPlayer/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_PREVIEWS: YES
+        CODE_SIGN_STYLE: Automatic
+    info:
+      path: HongguoPlayer/Info.plist
+      properties:
+        CFBundleDisplayName: 红果开源播放器
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        ITSAppUsesNonExemptEncryption: false
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UIStatusBarStyle: UIStatusBarStyleLightContent
+        UIViewControllerBasedStatusBarAppearance: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+
+schemes:
+  HongguoPlayer:
+    build:
+      targets:
+        HongguoPlayer: all
+    run:
+      config: Debug
+    archive:
+      config: Release
