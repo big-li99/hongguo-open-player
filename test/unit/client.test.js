@@ -2118,3 +2118,29 @@ test('quick card favorite, continue-watching in-place sync, episode sort/locate,
   assert.equal(playCalls, 0);
 });
 
+test('switching episodes via next, prev, or auto-ended does not show center OSD icon', () => {
+  const state = client(async () => response({}));
+  state.activeSeries.value = { series_id: 's1', series_title: '测试短剧' };
+  state.activeEpisodes.value = [
+    { vid: 'v1', vid_index: 1 },
+    { vid: 'v2', vid_index: 2 },
+    { vid: 'v3', vid_index: 3 }
+  ];
+  state.activeEpisodeIndex.value = 1;
+  state.videoEl.value = { currentTime: 0, pause() {}, play: async () => {} };
+
+  state.playNextEpisode();
+  assert.equal(state.activeEpisodeIndex.value, 2);
+  assert.equal(state.osdMessage.value, '');
+  assert.equal(state.osdIcon.value, '');
+
+  state.onEnded();
+  assert.equal(state.activeEpisodeIndex.value, 3);
+  assert.equal(state.osdMessage.value, '');
+  assert.equal(state.osdIcon.value, '');
+
+  state.playPrevEpisode();
+  assert.equal(state.activeEpisodeIndex.value, 2);
+  assert.equal(state.osdMessage.value, '');
+  assert.equal(state.osdIcon.value, '');
+});

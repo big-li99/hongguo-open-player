@@ -2600,7 +2600,6 @@ const app = createApp({
     function switchEpisode(ep, options = {}) {
       if (activeEpisodeIndex.value === ep.vid_index) return;
       const shouldAutoPlay = options.autoPlay !== false;
-      const prevIndex = activeEpisodeIndex.value;
       saveProgressNow();
       resetPlayback();
       videoErrorMessage.value = '';
@@ -2610,9 +2609,6 @@ const app = createApp({
       syncEpisodeGroupAndScroll(ep.vid_index, { scroll: true });
       loadDanmaku();
       currentTime.value = 0;
-      if (options.showOsd) {
-        showOSD(`第 ${ep.vid_index} 集`, ep.vid_index >= prevIndex ? 'next' : 'prev');
-      }
 
       nextTick(() => {
         if (videoEl.value) {
@@ -2634,7 +2630,7 @@ const app = createApp({
       if (activeEpisodeIndex.value <= 1) return;
       const prev = activeEpisodes.value.find(e => e.vid_index === activeEpisodeIndex.value - 1);
       if (prev) {
-        switchEpisode(prev, { showOsd: true });
+        switchEpisode(prev);
       }
     }
 
@@ -2642,7 +2638,7 @@ const app = createApp({
       if (activeEpisodeIndex.value >= activeEpisodes.value.length) return;
       const next = activeEpisodes.value.find(e => e.vid_index === activeEpisodeIndex.value + 1);
       if (next) {
-        switchEpisode(next, { showOsd: true });
+        switchEpisode(next);
       }
     }
 
