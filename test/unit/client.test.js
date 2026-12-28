@@ -2144,3 +2144,136 @@ test('switching episodes via next, prev, or auto-ended does not show center OSD 
   assert.equal(state.osdMessage.value, '');
   assert.equal(state.osdIcon.value, '');
 });
+
+test('near-end playback preloads next episode in standby slot and swaps seamlessly without buffering', async () => {
+  const state = client(async url => {
+    if (url.startsWith('/api/series/')) {
+      return response({
+        series_id: 's-preload',
+        series_title: '连播测试剧',
+        episodes: [
+          { vid: '201', vid_index: 1 },
+          { vid: '202', vid_index: 2 },
+          { vid: '203', vid_index: 3 }
+        ]
+      });
+    }
+    return response({});
+  });
+
+  await state.openTheater({ series_id: 's-preload' });
+  assert.equal(state.activeVideoSlot.value, 0);
+  assert.equal(state.slotSources.value[0], '/api/stream/201?next_vid=202&next_vids=202%2C203');
+  assert.equal(state.slotSources.value[1], '');
+
+  let slot0Paused = 0;
+  let slot1Played = 0;
+  const el0 = {
+    currentTime: 20,
+    duration: 90,
+    playbackRate: 1,
+    volume: 1,
+    muted: false,
+    paused: false,
+    readyState: 4,
+    buffered: { length: 1, end: () => 90 },
+    pause() { slot0Paused++; this.paused = true; },
+    play: async () => { this.paused = false; }
+  };
+  const el1 = {
+    currentTime: 0,
+    duration: 85,
+    videoWidth: 1080,
+    videoHeight: 1920,
+    playbackRate: 1,
+    volume: 1,
+    muted: true,
+    paused: true,
+    readyState: 4,
+    buffered: { length: 1, end: () => 25 },
+    pause() { this.paused = true; },
+    play() { slot1Played++; this.paused = false; return Promise.resolve(); }
+  };
+  state.setVideoSlotRef(0, el0);
+  state.setVideoSlotRef(1, el1);
+  state.onLoadedMetadata();
+  state.onPlay();
+
+  // Mid-episode (70s remaining): standby slot must stay empty
+  state.onTimeUpdate();
+  assert.equal(state.slotSources.value[1], '');
+  assert.equal(state.preloadedSlotUrl.value, '');
+
+  // Near-end (10s remaining): standby slot starts preloading episode 2
+  el0.currentTime = 80;
+  state.onTimeUpdate();
+  const expectedNextUrl = '/api/stream/202?next_vid=203';
+  assert.equal(state.slotSources.value[1], expectedNextUrl);
+  assert.equal(state.preloadedSlotUrl.value, expectedNextUrl);
+  assert.equal(state.preloadedSlotReady.value, false);
+
+  // Standby finishes buffering -> ready flag set without affecting active playback
+  state.onSlotCanPlay(1, { target: el1 });
+  assert.equal(state.preloadedSlotReady.value, true);
+  assert.equal(state.activeEpisodeIndex.value, 1);
+
+  // Current episode ends -> instant slot swap to preloaded slot 1 with zero buffering flash
+  const oldSlot0Key = state.slotKeys.value[0];
+  state.volume.value = 0.7;
+  state.isMuted.value = false;
+  state.playbackRate.value = '1.25';
+  state.onSlotEnded(0, { target: el0 });
+
+  assert.equal(state.activeEpisodeIndex.value, 2);
+  assert.equal(state.activeVideoSlot.value, 1);
+  assert.equal(state.videoEl.value, el1);
+  assert.equal(slot0Paused, 1);
+  assert.equal(slot1Played, 1);
+  assert.equal(state.isBuffering.value, false);
+  assert.equal(state.isPlaying.value, true);
+  assert.equal(el1.muted, false);
+  assert.equal(el1.volume, 0.7);
+  assert.equal(el1.playbackRate, 1.25);
+  assert.equal(state.duration.value, 85);
+  assert.equal(state.videoResolution.value.width, 1080);
+  // Old slot 0 is cleared and re-keyed to release memory cleanly
+  assert.equal(state.slotSources.value[0], '');
+  assert.equal(state.slotKeys.value[0], oldSlot0Key + 1);
+});
+
+test('standby preload error fails silently without showing videoErrorMessage or retry-looping', async () => {
+  const state = client(async () => response({}));
+  state.activeSeries.value = { series_id: 's-err', series_title: '错误隔离测试' };
+  state.activeEpisodes.value = [
+    { vid: '301', vid_index: 1 },
+    { vid: '302', vid_index: 2 }
+  ];
+  state.activeEpisodeIndex.value = 1;
+  state.isPlaying.value = true;
+  state.duration.value = 60;
+  const el0 = {
+    currentTime: 50,
+    duration: 60,
+    playbackRate: 1,
+    buffered: { length: 0 },
+    pause() {},
+    play: async () => {}
+  };
+  state.setVideoSlotRef(0, el0);
+
+  // Trigger near-end preload into standby slot 1
+  state.onTimeUpdate();
+  assert.equal(state.slotSources.value[1], '/api/stream/302');
+
+  // Standby errors (e.g. ByteVC2 409) -> silently cleared, active playback untouched
+  state.onSlotError(1, { target: {} });
+  assert.equal(state.videoErrorMessage.value, '');
+  assert.equal(state.slotSources.value[1], '');
+  assert.equal(state.preloadedSlotUrl.value, '');
+
+  // Subsequent timeupdate must NOT retry-loop the same failed URL
+  el0.currentTime = 52;
+  state.onTimeUpdate();
+  assert.equal(state.slotSources.value[1], '');
+});
+

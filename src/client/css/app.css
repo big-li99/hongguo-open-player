@@ -2511,6 +2511,8 @@ html.platform-win .theater-view.sidebar-closed:not(.is-fullscreen) .player-heade
 }
 
 .video-element {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   max-width: 100%;
@@ -2519,6 +2521,13 @@ html.platform-win .theater-view.sidebar-closed:not(.is-fullscreen) .player-heade
   background-color: #000;
   outline: none;
   cursor: pointer;
+  z-index: 2;
+}
+
+.video-element.is-standby {
+  z-index: 1;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .video-element.fit-cover {

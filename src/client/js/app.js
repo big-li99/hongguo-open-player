@@ -112,6 +112,20 @@ const app = createApp({
 
     // 剧场模式与播放器
     const videoEl = ref(null);
+    const videoSlotEls = [null, null];
+    const activeVideoSlot = ref(0);
+    const slotSources = ref(['', '']);
+    const slotKeys = ref([0, 0]);
+    const preloadedSlotUrl = ref('');
+    const preloadedSlotReady = ref(false);
+    const preloadFailedUrl = ref('');
+    const NEAR_END_PRELOAD_SEC = 15;
+    function setVideoSlotRef(slot, el) {
+      videoSlotEls[slot] = el || null;
+      if (slot === activeVideoSlot.value) {
+        videoEl.value = el || null;
+      }
+    }
     const activeSeries = ref(null);
     const activeEpisodes = ref([]);
     const activeEpisodeIndex = ref(1);
@@ -1268,22 +1282,80 @@ const app = createApp({
       }).catch(() => {});
     }
 
-    // 当前播放直链 (通过本地边下边解代理)
-    const currentStreamUrl = computed(() => {
-      const ep = activeEpisodes.value.find(e => e.vid_index === activeEpisodeIndex.value);
+    function buildStreamUrl(episodeIndex, { refreshTick = 0 } = {}) {
+      const ep = activeEpisodes.value.find(e => e.vid_index === episodeIndex);
       if (!ep || !ep.vid) return '';
       // 计算后续分集便于服务端批量拉取与无感预加载
-      const nextEp1 = activeEpisodes.value.find(e => e.vid_index === activeEpisodeIndex.value + 1);
-      const nextEp2 = activeEpisodes.value.find(e => e.vid_index === activeEpisodeIndex.value + 2);
-      const nextEp3 = activeEpisodes.value.find(e => e.vid_index === activeEpisodeIndex.value + 3);
+      const nextEp1 = activeEpisodes.value.find(e => e.vid_index === episodeIndex + 1);
+      const nextEp2 = activeEpisodes.value.find(e => e.vid_index === episodeIndex + 2);
+      const nextEp3 = activeEpisodes.value.find(e => e.vid_index === episodeIndex + 3);
       const nextList = [nextEp1?.vid, nextEp2?.vid, nextEp3?.vid].filter(Boolean);
       const params = [];
       if (window.Bytevc2Stream?.supported()) params.push('mse=1');
       if (!hevcSupported.value) params.push('hevc=0');
       if (nextEp1?.vid) params.push(`next_vid=${encodeURIComponent(nextEp1.vid)}`);
       if (nextList.length > 1) params.push(`next_vids=${encodeURIComponent(nextList.join(','))}`);
-      if (streamRefreshTick.value > 0) params.push(`refresh=${streamRefreshTick.value}`);
+      if (refreshTick > 0) params.push(`refresh=${refreshTick}`);
       return `/api/stream/${ep.vid}${params.length ? '?' + params.join('&') : ''}`;
+    }
+
+    // 当前播放直链 (通过本地边下边解代理)
+    const currentStreamUrl = computed(() => buildStreamUrl(activeEpisodeIndex.value, { refreshTick: streamRefreshTick.value }));
+    const nextEpisodeStreamUrl = computed(() => buildStreamUrl(activeEpisodeIndex.value + 1));
+
+    function clearStandbyPreload() {
+      const standbySlot = 1 - activeVideoSlot.value;
+      const hadStandby = Boolean(slotSources.value[standbySlot] || preloadedSlotUrl.value);
+      preloadedSlotUrl.value = '';
+      preloadedSlotReady.value = false;
+      preloadFailedUrl.value = '';
+      if (hadStandby) {
+        try { videoSlotEls[standbySlot]?.pause?.(); } catch (_) {}
+        slotSources.value = standbySlot === 0 ? ['', slotSources.value[1]] : [slotSources.value[0], ''];
+        slotKeys.value = standbySlot === 0 ? [slotKeys.value[0] + 1, slotKeys.value[1]] : [slotKeys.value[0], slotKeys.value[1] + 1];
+      }
+    }
+
+    function setActiveSlotSource(url, { forceRecreate = false } = {}) {
+      const slot = activeVideoSlot.value;
+      const normalized = url || '';
+      const changed = slotSources.value[slot] !== normalized;
+      if (!changed && !forceRecreate) return;
+      slotSources.value = slot === 0 ? [normalized, slotSources.value[1]] : [slotSources.value[0], normalized];
+      slotKeys.value = slot === 0 ? [slotKeys.value[0] + 1, slotKeys.value[1]] : [slotKeys.value[0], slotKeys.value[1] + 1];
+    }
+
+    function clearAllVideoSlots() {
+      for (const el of videoSlotEls) {
+        try { el?.pause?.(); } catch (_) {}
+      }
+      preloadedSlotUrl.value = '';
+      preloadedSlotReady.value = false;
+      preloadFailedUrl.value = '';
+      slotSources.value = ['', ''];
+      slotKeys.value = [slotKeys.value[0] + 1, slotKeys.value[1] + 1];
+    }
+
+    function maybePreloadNextEpisode(remaining) {
+      if (!isPlaying.value || isScrubbing.value) return;
+      if (!Number.isFinite(duration.value) || duration.value <= 0) return;
+      if (!Number.isFinite(remaining) || remaining <= 0) return;
+      const nearEnd = remaining <= NEAR_END_PRELOAD_SEC || (duration.value < 24 && currentTime.value >= duration.value * 0.55);
+      if (!nearEnd) return;
+      const nextUrl = nextEpisodeStreamUrl.value;
+      if (!nextUrl || nextUrl === preloadedSlotUrl.value || nextUrl === preloadFailedUrl.value) return;
+      const standbySlot = 1 - activeVideoSlot.value;
+      preloadedSlotUrl.value = nextUrl;
+      preloadedSlotReady.value = false;
+      slotSources.value = standbySlot === 0 ? [nextUrl, slotSources.value[1]] : [slotSources.value[0], nextUrl];
+    }
+
+    watch(currentStreamUrl, nextUrl => {
+      if (viewMode.value !== 'theater') return;
+      const normalized = nextUrl || '';
+      if (slotSources.value[activeVideoSlot.value] === normalized) return;
+      clearStandbyPreload();
+      setActiveSlotSource(normalized, { forceRecreate: true });
     });
 
     const playedPercent = computed(() => {
@@ -2472,6 +2544,7 @@ const app = createApp({
       saveProgressNow();
       if (videoEl.value && typeof videoEl.value.pause === 'function') videoEl.value.pause();
       resetPlayback();
+      clearAllVideoSlots();
       videoResolution.value = { width: 0, height: 0 };
       setControlsHidden(false);
       clearTimeout(controlsHideTimer);
@@ -2503,6 +2576,7 @@ const app = createApp({
         if (!options.skipSave) saveProgressNow();
         if (videoEl.value) videoEl.value.pause();
         resetPlayback();
+        clearStandbyPreload();
         if (!detail.intro && drama?.description) {
           detail.intro = drama.description;
         }
@@ -2542,6 +2616,7 @@ const app = createApp({
           resumeSec = 0;
         }
         activeEpisodeIndex.value = targetIndex;
+        setActiveSlotSource(currentStreamUrl.value, { forceRecreate: true });
         loadDanmaku();
         syncEpisodeGroupAndScroll(targetIndex, { scroll: false });
 
@@ -2600,12 +2675,81 @@ const app = createApp({
     function switchEpisode(ep, options = {}) {
       if (activeEpisodeIndex.value === ep.vid_index) return;
       const shouldAutoPlay = options.autoPlay !== false;
+      const targetUrl = buildStreamUrl(ep.vid_index, { refreshTick: 0 });
+      const standbySlot = 1 - activeVideoSlot.value;
+      const standbyEl = videoSlotEls[standbySlot];
+      const hasPreloadedStandby = Boolean(
+        targetUrl &&
+        slotSources.value[standbySlot] === targetUrl &&
+        preloadedSlotUrl.value === targetUrl
+      );
+      const standbyReady = hasPreloadedStandby && (
+        preloadedSlotReady.value ||
+        Boolean(standbyEl && standbyEl.readyState >= 3)
+      );
+      const oldSlot = activeVideoSlot.value;
+      const oldEl = videoSlotEls[oldSlot] || videoEl.value;
+
       saveProgressNow();
       resetPlayback();
       videoErrorMessage.value = '';
       streamRefreshTick.value = 0;
+
+      if (hasPreloadedStandby) {
+        try { oldEl?.pause?.(); } catch (_) {}
+        activeVideoSlot.value = standbySlot;
+        if (standbyEl) {
+          videoEl.value = standbyEl;
+        }
+        preloadedSlotUrl.value = '';
+        preloadedSlotReady.value = false;
+        preloadFailedUrl.value = '';
+        // 清空并销毁旧槽位，释放已播完剧集的解码器与缓冲内存，不影响已预加载的新槽位
+        slotSources.value = oldSlot === 0 ? ['', slotSources.value[1]] : [slotSources.value[0], ''];
+        slotKeys.value = oldSlot === 0 ? [slotKeys.value[0] + 1, slotKeys.value[1]] : [slotKeys.value[0], slotKeys.value[1] + 1];
+
+        isBuffering.value = shouldAutoPlay && !standbyReady;
+        if (shouldAutoPlay && standbyReady) {
+          isPlaying.value = true;
+        }
+        activeEpisodeIndex.value = ep.vid_index;
+        syncEpisodeGroupAndScroll(ep.vid_index, { scroll: true });
+        loadDanmaku();
+        currentTime.value = 0;
+
+        const targetEl = videoEl.value;
+        if (targetEl) {
+          try { targetEl.currentTime = 0; } catch (_) {}
+          targetEl.volume = Number(volume.value);
+          targetEl.muted = isMuted.value;
+          targetEl.playbackRate = parseFloat(playbackRate.value);
+          if (targetEl.readyState >= 1 || (Number.isFinite(targetEl.duration) && targetEl.duration > 0)) {
+            syncActiveVideoMetadata(targetEl);
+            if (checkVideoDimensionsFallback(targetEl)) return;
+          }
+          if (targetEl.buffered?.length > 0 && duration.value > 0) {
+            const bufferedEnd = targetEl.buffered.end(targetEl.buffered.length - 1);
+            bufferedPercent.value = Math.min(100, (bufferedEnd / duration.value) * 100);
+          }
+          if (shouldAutoPlay) {
+            const playPromise = targetEl.play?.();
+            playPromise?.catch?.(e => {
+              console.log('播放被策略拦截，等待用户交互:', e.message);
+              isPlaying.value = false;
+              isBuffering.value = false;
+            });
+          } else {
+            targetEl.pause?.();
+          }
+        }
+        keepPlayerFocus();
+        return;
+      }
+
+      clearStandbyPreload();
       isBuffering.value = shouldAutoPlay;
       activeEpisodeIndex.value = ep.vid_index;
+      setActiveSlotSource(currentStreamUrl.value, { forceRecreate: true });
       syncEpisodeGroupAndScroll(ep.vid_index, { scroll: true });
       loadDanmaku();
       currentTime.value = 0;
@@ -2766,6 +2910,7 @@ const app = createApp({
             notify(result.error || '小窗打开失败');
           } else {
             miniWindowActive.value = true;
+            clearStandbyPreload();
             if (result?.bossKeyRegistered === false) {
               notify(`已切换到置顶小窗（老板键 ${bossKeyHint} 与其他软件冲突，可点击顶部👁隐藏）`);
             } else {
@@ -2997,6 +3142,8 @@ const app = createApp({
       isBuffering.value = true;
       reportClientLog('WARN', '检测到视频画面尺寸为 0x0，当前环境可能不支持 HEVC 解码，自动切换至兼容片源或转码播放');
       hevcSupported.value = false;
+      clearStandbyPreload();
+      setActiveSlotSource(currentStreamUrl.value, { forceRecreate: true });
       if (typeof nextTick === 'function') {
         nextTick(() => {
           videoEl.value?.play?.().catch(() => {});
@@ -3027,38 +3174,41 @@ const app = createApp({
       clearTimeout(controlsHideTimer);
     }
 
+    function syncActiveVideoMetadata(video) {
+      if (!video) return;
+      videoErrorMessage.value = '';
+      progressReady = true;
+      duration.value = video.duration || 0;
+      if (video.videoWidth && video.videoHeight) {
+        videoResolution.value = {
+          width: video.videoWidth,
+          height: video.videoHeight
+        };
+        if (isMiniMode) {
+          window.hongguoDesktop?.fitMiniToVideo?.(video.videoWidth, video.videoHeight);
+        }
+      }
+      video.volume = Number(volume.value);
+      video.muted = isMuted.value;
+      if (navigator.mediaSession && typeof MediaMetadata !== 'undefined') {
+        navigator.mediaSession.metadata = new MediaMetadata({ title: `${activeSeries.value?.series_title || ''} · 第 ${activeEpisodeIndex.value} 集`, artist: '红果开源播放器' });
+      }
+      reportClientLog('INFO', `视频元数据解析就绪: 《${activeSeries.value?.series_title || ''}》 第 ${activeEpisodeIndex.value} 集, 时长=${formatTime(duration.value)}, 画面=${video.videoWidth || 0}x${video.videoHeight || 0}`);
+      video.playbackRate = parseFloat(playbackRate.value);
+      if (pendingResumeSec > 0 && pendingResumeSec < duration.value) {
+        try {
+          video.currentTime = pendingResumeSec;
+          danmakuEngine?.seek?.();
+        } catch (e) {
+          console.warn('恢复历史播放位置失败:', e);
+        }
+      }
+      pendingResumeSec = 0;
+    }
+
     function onLoadedMetadata(event) {
       if (event && event.target !== videoEl.value) return;
-      if (videoEl.value) {
-        videoErrorMessage.value = '';
-        progressReady = true;
-        duration.value = videoEl.value.duration || 0;
-        if (videoEl.value.videoWidth && videoEl.value.videoHeight) {
-          videoResolution.value = {
-            width: videoEl.value.videoWidth,
-            height: videoEl.value.videoHeight
-          };
-          if (isMiniMode) {
-            window.hongguoDesktop?.fitMiniToVideo?.(videoEl.value.videoWidth, videoEl.value.videoHeight);
-          }
-        }
-        videoEl.value.volume = Number(volume.value);
-        videoEl.value.muted = isMuted.value;
-        if (navigator.mediaSession && typeof MediaMetadata !== 'undefined') {
-          navigator.mediaSession.metadata = new MediaMetadata({ title: `${activeSeries.value?.series_title || ''} · 第 ${activeEpisodeIndex.value} 集`, artist: '红果开源播放器' });
-        }
-        reportClientLog('INFO', `视频元数据解析就绪: 《${activeSeries.value?.series_title || ''}》 第 ${activeEpisodeIndex.value} 集, 时长=${formatTime(duration.value)}, 画面=${videoEl.value.videoWidth || 0}x${videoEl.value.videoHeight || 0}`);
-        videoEl.value.playbackRate = parseFloat(playbackRate.value);
-        if (pendingResumeSec > 0 && pendingResumeSec < duration.value) {
-          try {
-            videoEl.value.currentTime = pendingResumeSec;
-            danmakuEngine?.seek?.();
-          } catch (e) {
-            console.warn('恢复历史播放位置失败:', e);
-          }
-        }
-        pendingResumeSec = 0;
-      }
+      syncActiveVideoMetadata(videoEl.value);
     }
 
     function onTimeUpdate(event) {
@@ -3083,12 +3233,96 @@ const app = createApp({
             fetch(`/api/prefetch/${encodeURIComponent(next.vid)}${query}`, { method: 'POST' }).catch(() => {});
           }
         }
+        // 快播放完时在隐藏备用槽位提前缓冲并解码下一集，切集时秒播无黑屏
+        maybePreloadNextEpisode(remaining);
         // 计算缓冲进度
         if (videoEl.value.buffered.length > 0 && duration.value > 0) {
           const bufferedEnd = videoEl.value.buffered.end(videoEl.value.buffered.length - 1);
           bufferedPercent.value = Math.min(100, (bufferedEnd / duration.value) * 100);
         }
       }
+    }
+
+    function onSlotPlay(slot, event) {
+      if (slot !== activeVideoSlot.value) {
+        try { event?.target?.pause?.(); } catch (_) {}
+        return;
+      }
+      onPlay(event);
+    }
+
+    function onSlotPause(slot, event) {
+      if (slot !== activeVideoSlot.value) return;
+      onPause(event);
+    }
+
+    function onSlotCanPlay(slot, event) {
+      if (slot === activeVideoSlot.value) {
+        onCanPlay(event);
+        return;
+      }
+      const src = slotSources.value[slot];
+      if (src && src === preloadedSlotUrl.value) {
+        preloadedSlotReady.value = true;
+        try {
+          if (event?.target && !event.target.paused) event.target.pause();
+        } catch (_) {}
+      }
+    }
+
+    function onSlotLoadedData(slot, event) {
+      if (slot === activeVideoSlot.value) {
+        onCanPlay(event);
+        return;
+      }
+      const src = slotSources.value[slot];
+      if (src && src === preloadedSlotUrl.value && event?.target?.readyState >= 3) {
+        preloadedSlotReady.value = true;
+      }
+    }
+
+    function onSlotLoadedMetadata(slot, event) {
+      if (slot !== activeVideoSlot.value) {
+        try {
+          if (event?.target && !event.target.paused) event.target.pause();
+        } catch (_) {}
+        return;
+      }
+      onLoadedMetadata(event);
+    }
+
+    function onSlotTimeUpdate(slot, event) {
+      if (slot !== activeVideoSlot.value) return;
+      onTimeUpdate(event);
+    }
+
+    function onSlotEnded(slot, event) {
+      if (slot !== activeVideoSlot.value) return;
+      onEnded(event);
+    }
+
+    function onSlotWaiting(slot, event) {
+      if (slot !== activeVideoSlot.value) return;
+      if (event && event.target !== videoEl.value) return;
+      isBuffering.value = true;
+    }
+
+    function onSlotPlaying(slot, event) {
+      if (slot !== activeVideoSlot.value) return;
+      if (event && event.target !== videoEl.value) return;
+      isBuffering.value = false;
+    }
+
+    function onSlotError(slot, event) {
+      if (slot === activeVideoSlot.value) {
+        onVideoError(event);
+        return;
+      }
+      const failedUrl = slotSources.value[slot];
+      if (!failedUrl) return;
+      // 预加载失败（如 ByteVC2 409 或瞬时波动）静默放弃，切集时回退常规加载，不打断当前播放
+      clearStandbyPreload();
+      preloadFailedUrl.value = failedUrl;
     }
 
     function handleMiniWheel(e) {
@@ -3211,10 +3445,14 @@ const app = createApp({
       bytevc2FallbackActive = false;
       videoErrorMessage.value = '';
       streamRefreshTick.value++;
-      if (videoEl.value) {
-        videoEl.value.load();
-        videoEl.value.play().catch(console.error);
-      }
+      clearStandbyPreload();
+      setActiveSlotSource(currentStreamUrl.value, { forceRecreate: true });
+      nextTick(() => {
+        if (videoEl.value) {
+          videoEl.value.load?.();
+          videoEl.value.play?.().catch(console.error);
+        }
+      });
     }
 
     // ================= 辅助工具方法 =================
@@ -3687,6 +3925,12 @@ const app = createApp({
       loadingCatalog,
       hasMore,
       videoEl,
+      activeVideoSlot,
+      slotSources,
+      slotKeys,
+      preloadedSlotUrl,
+      preloadedSlotReady,
+      setVideoSlotRef,
       activeSeries,
       activeEpisodes,
       activeEpisodeIndex,
@@ -3705,6 +3949,7 @@ const app = createApp({
       videoResolution, resolutionText, resolutionTitle, hevcSupported,
       currentGroup,
       currentStreamUrl,
+      nextEpisodeStreamUrl,
       episodeGroups,
       currentGroupEpisodes,
       loadCatalog,
@@ -3743,6 +3988,16 @@ const app = createApp({
       onTimeUpdate,
       onEnded,
       onVideoError,
+      onSlotPlay,
+      onSlotPause,
+      onSlotCanPlay,
+      onSlotLoadedData,
+      onSlotLoadedMetadata,
+      onSlotTimeUpdate,
+      onSlotEnded,
+      onSlotWaiting,
+      onSlotPlaying,
+      onSlotError,
       retryCurrentEpisode,
       formatTime,
       isEpisodeWatched,

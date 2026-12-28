@@ -410,6 +410,8 @@ class StreamService {
     for (const job of this.inFlightPlans.values()) job.controller.abort(new Error('Player stopped'));
     this.inFlightPlans.clear();
     this.planPrefetch?.abort();
+    this.planPrefetch = null;
+    this.planPrefetchVid = null;
     for (const controller of this.streamControllers) controller.abort(new Error('Player stopped'));
     this.cache.clear();
     this.fragmentCache.clear();
@@ -433,6 +435,7 @@ class StreamService {
       clearTimeout(this.prefetchTimers.get(oldest));
       this.prefetchTimers.delete(oldest);
     }
+    const delayMs = minValidityMs > 0 ? 0 : 4000;
     const timer = setTimeout(() => {
       this.prefetchTimers.delete(key);
       if (this.activeJob && !this.activeJob.background) return;
@@ -441,11 +444,17 @@ class StreamService {
         this.planPrefetch?.abort();
         const controller = new AbortController();
         this.planPrefetch = controller;
+        this.planPrefetchVid = String(vid);
         this.getStreamingPlan(String(vid), quality, controller.signal, minValidityMs, nextVids, false, allowHevc).then(() => {
           logger.info('StreamService', `[Prefetch] 成功预热下一集流分片元数据: vid=${vid}`);
         }).catch(error => {
           if (!controller.signal.aborted) logger.warn('StreamService', `[Prefetch] 下一集元数据预热失败: ${error.message}`);
-        }).finally(() => { if (this.planPrefetch === controller) this.planPrefetch = null; });
+        }).finally(() => {
+          if (this.planPrefetch === controller) {
+            this.planPrefetch = null;
+            this.planPrefetchVid = null;
+          }
+        });
         return;
       }
       if (this.activeStreams) return;
@@ -454,7 +463,7 @@ class StreamService {
       }).catch(err => {
         logger.warn('StreamService', `[Prefetch] 预加载分集 ${vid} 失败: ${err.message}`);
       });
-    }, 4000);
+    }, delayMs);
     timer.unref?.();
     this.prefetchTimers.set(key, timer);
   }
@@ -663,7 +672,22 @@ class StreamService {
       return;
     }
     if (res.destroyed) { this.releaseStreamSlot(); return; }
-    this.planPrefetch?.abort();
+    const nextVids = [];
+    if (typeof req.query?.next_vids === 'string' && req.query.next_vids.length <= 1024) {
+      for (const v of req.query.next_vids.split(',')) {
+        if (nextVids.length >= 20) break;
+        const clean = v.trim();
+        if (/^\d{1,30}$/.test(clean) && !nextVids.includes(clean)) nextVids.push(clean);
+      }
+    }
+    if (req.query?.next_vid) {
+      const clean = String(req.query.next_vid).trim();
+      if (/^\d{1,30}$/.test(clean) && !nextVids.includes(clean)) nextVids.push(clean);
+    }
+    // 当前集或即将切换的下一集正在预热时保留在途预热，仅在跳到无关分集时取消旧预热。
+    if (this.planPrefetch && this.planPrefetchVid !== String(vid) && !nextVids.includes(this.planPrefetchVid)) {
+      this.planPrefetch.abort();
+    }
     const controller = new AbortController();
     this.streamControllers.add(controller);
     const disconnected = () => { if (!res.writableEnded) controller.abort(new Error('Playback disconnected')); };
@@ -692,18 +716,6 @@ class StreamService {
           this.consumedRefreshes.delete(this.consumedRefreshes.keys().next().value);
         }
       }
-    }
-    const nextVids = [];
-    if (typeof req.query?.next_vids === 'string' && req.query.next_vids.length <= 1024) {
-      for (const v of req.query.next_vids.split(',')) {
-        if (nextVids.length >= 20) break;
-        const clean = v.trim();
-        if (/^\d{1,30}$/.test(clean) && !nextVids.includes(clean)) nextVids.push(clean);
-      }
-    }
-    if (req.query?.next_vid) {
-      const clean = String(req.query.next_vid).trim();
-      if (/^\d{1,30}$/.test(clean) && !nextVids.includes(clean)) nextVids.push(clean);
     }
     let activePlanEntry = null;
     let upstreamReadError = null;

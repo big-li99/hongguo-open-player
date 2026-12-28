@@ -1020,25 +1020,27 @@
           </div>
 
           <video
-            :key="currentStreamUrl"
-            ref="videoEl"
+            v-for="slot in [0, 1]"
+            :key="slot + '-' + slotKeys[slot]"
+            :ref="el => setVideoSlotRef(slot, el)"
             class="video-element"
-            :class="{ 'fit-cover': fitMode === 'cover' }"
-            :src="currentStreamUrl"
+            :class="{ 'fit-cover': fitMode === 'cover', 'is-standby': activeVideoSlot !== slot }"
+            :src="slotSources[slot] || undefined"
             playsinline
             preload="auto"
-            autoplay
-            @play="onPlay"
-            @pause="onPause"
-            @canplay="onCanPlay"
-            @loadeddata="onCanPlay"
-            @timeupdate="onTimeUpdate"
-            @ended="onEnded"
-            @loadedmetadata="onLoadedMetadata"
-            @waiting="isBuffering = true"
-            @playing="isBuffering = false"
-            @error="onVideoError"
-            @click="handleVideoClick"
+            :autoplay="activeVideoSlot === slot"
+            :muted="activeVideoSlot === slot ? isMuted : true"
+            @play="onSlotPlay(slot, $event)"
+            @pause="onSlotPause(slot, $event)"
+            @canplay="onSlotCanPlay(slot, $event)"
+            @loadeddata="onSlotLoadedData(slot, $event)"
+            @timeupdate="onSlotTimeUpdate(slot, $event)"
+            @ended="onSlotEnded(slot, $event)"
+            @loadedmetadata="onSlotLoadedMetadata(slot, $event)"
+            @waiting="onSlotWaiting(slot, $event)"
+            @playing="onSlotPlaying(slot, $event)"
+            @error="onSlotError(slot, $event)"
+            @click="activeVideoSlot === slot && handleVideoClick()"
           ></video>
 
           <div v-if="danmakuEnabled" ref="danmakuLayer" class="danmaku-layer" :style="{ opacity: danmakuOpacity, height: (danmakuRows * 32) + 'px' }" aria-hidden="true"></div>
@@ -1558,25 +1560,27 @@
           <span class="osd-text">{{ osdMessage }}</span>
         </div>
         <video
-          :key="currentStreamUrl"
-          ref="videoEl"
+          v-for="slot in [0, 1]"
+          :key="slot + '-' + slotKeys[slot]"
+          :ref="el => setVideoSlotRef(slot, el)"
           class="video-element"
-          :class="{ 'fit-cover': fitMode === 'cover' }"
-          :src="currentStreamUrl"
+          :class="{ 'fit-cover': fitMode === 'cover', 'is-standby': activeVideoSlot !== slot }"
+          :src="slotSources[slot] || undefined"
           playsinline
           preload="auto"
-          autoplay
-          @play="onPlay"
-          @pause="onPause"
-          @canplay="onCanPlay"
-          @loadeddata="onCanPlay"
-          @timeupdate="onTimeUpdate"
-          @ended="onEnded"
-          @loadedmetadata="onLoadedMetadata"
-          @waiting="isBuffering = true"
-          @playing="isBuffering = false"
-          @error="onVideoError"
-          @click="handleMiniVideoClick"
+          :autoplay="activeVideoSlot === slot"
+          :muted="activeVideoSlot === slot ? isMuted : true"
+          @play="onSlotPlay(slot, $event)"
+          @pause="onSlotPause(slot, $event)"
+          @canplay="onSlotCanPlay(slot, $event)"
+          @loadeddata="onSlotLoadedData(slot, $event)"
+          @timeupdate="onSlotTimeUpdate(slot, $event)"
+          @ended="onSlotEnded(slot, $event)"
+          @loadedmetadata="onSlotLoadedMetadata(slot, $event)"
+          @waiting="onSlotWaiting(slot, $event)"
+          @playing="onSlotPlaying(slot, $event)"
+          @error="onSlotError(slot, $event)"
+          @click="activeVideoSlot === slot && handleMiniVideoClick()"
         ></video>
 
         <div v-if="danmakuEnabled" ref="danmakuLayer" class="danmaku-layer mini-danmaku-layer" :style="{ opacity: danmakuOpacity, height: Math.min(danmakuRows * 24, 120) + 'px' }" aria-hidden="true"></div>

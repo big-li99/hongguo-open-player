@@ -582,3 +582,49 @@ test('dynamic CDN health scoring ranks faster/healthier hosts higher and downloa
   assert.deepEqual(requested, ['https://cdn-only1080.example/a.mp4']);
   service.shutdown();
 });
+
+test('near-end prefetch runs immediately and is not aborted by current-episode or target-episode Range requests', async () => {
+  const { Writable } = require('node:stream');
+  const service = new StreamService();
+  const scheduledDelays = [];
+  const originalSetTimeout = global.setTimeout;
+  try {
+    global.setTimeout = (fn, delay) => {
+      scheduledDelays.push(delay);
+      return { unref() {} };
+    };
+    service.prefetch('202', 'auto', true, 0, ['203']);
+    service.prefetch('203', 'auto', true, 45000, ['204']);
+    assert.deepEqual(scheduledDelays, [4000, 0]);
+  } finally {
+    global.setTimeout = originalSetTimeout;
+  }
+
+  // Seed an active planPrefetch for episode 202 and verify Range reads for 201 (next_vid=202) and 202 keep it alive
+  const mockPlan = { size: 5, bytes: 5, read: async function* () { yield Buffer.from('12345'); } };
+  service.plans.set('201:auto', { plan: mockPlan, expires: Date.now() + 90000 });
+  service.plans.set('202:auto', { plan: mockPlan, expires: Date.now() + 90000 });
+  service.plans.set('299:auto', { plan: mockPlan, expires: Date.now() + 90000 });
+
+  const prefetchController = new AbortController();
+  service.planPrefetch = prefetchController;
+  service.planPrefetchVid = '202';
+
+  const makeRes = () => {
+    const res = new Writable({ write(_c, _e, cb) { cb(); } });
+    res.writeHead = () => {};
+    return res;
+  };
+
+  await service.handleStream({ headers: { range: 'bytes=0-4' }, query: { next_vid: '202' } }, makeRes(), '201');
+  assert.equal(prefetchController.signal.aborted, false, 'current episode Range read must not abort next episode prefetch');
+
+  await service.handleStream({ headers: { range: 'bytes=0-4' }, query: { next_vid: '203' } }, makeRes(), '202');
+  assert.equal(prefetchController.signal.aborted, false, 'target episode stream request must not abort its own prefetch');
+
+  await service.handleStream({ headers: { range: 'bytes=0-4' }, query: { next_vid: '300' } }, makeRes(), '299');
+  assert.equal(prefetchController.signal.aborted, true, 'unrelated episode jump should abort stale prefetch');
+
+  service.shutdown();
+});
+
