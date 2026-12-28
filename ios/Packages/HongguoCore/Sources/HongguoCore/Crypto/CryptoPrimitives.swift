@@ -200,7 +200,7 @@ public enum CryptoPrimitives {
         var moved = 0
         let updateStatus = input.withUnsafeBytes { inPtr in
             output.withUnsafeMutableBytes { outPtr in
-                CCCryptorUpdate(cryptor, inPtr.baseAddress, input.count, outPtr.baseAddress, output.count, &moved)
+                CCCryptorUpdate(cryptor, inPtr.baseAddress, input.count, outPtr.baseAddress, outPtr.count, &moved)
             }
         }
         guard updateStatus == kCCSuccess else {

@@ -9,7 +9,7 @@ public enum SM3 {
     }
 
     public static func hash(_ input: String) -> Data {
-        hash(Array(input.utf8))
+        Data(hash(Array(input.utf8)))
     }
 
     public static func hash(_ source: [UInt8]) -> [UInt8] {

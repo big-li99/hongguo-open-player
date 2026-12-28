@@ -201,7 +201,7 @@ function topBoxesOf(buf) {
 const co64Top = topBoxesOf(mp4MoovLastCo64Enc);
 const co64Moov = co64Top.find(b => b.typ === 'moov');
 const co64Plan = createMp4StreamingPlan(
-  mp4MoovLastCo64Enc.subarray(co64Moov.off, co64Moov.off + co64Moov.size),
+  Buffer.from(mp4MoovLastCo64Enc.subarray(co64Moov.off, co64Moov.off + co64Moov.size)),
   co64Top,
   mp4MoovLastCo64Enc.length
 );

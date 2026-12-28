@@ -1,43 +1,53 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import Foundation
-import XCTest
+import Testing
 @testable import HongguoCore
 
-final class MediaAndServerTests: XCTestCase {
+@Suite("Media & Loopback Server")
+struct MediaAndServerTests {
     private func loadGoldenJSON() throws -> [String: Any] {
-        guard let url = Bundle.module.url(forResource: "golden-vectors", withExtension: "json", subdirectory: "Fixtures") else {
-            XCTFail("Missing golden-vectors.json")
-            throw NSError(domain: "Fixture", code: 1)
-        }
+        let url = try #require(
+            Bundle.module.url(forResource: "golden-vectors", withExtension: "json", subdirectory: "Fixtures"),
+            "Missing golden-vectors.json"
+        )
         let data = try Data(contentsOf: url)
-        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
-    func testCENCMP4FullDecryptionMatchesGoldenVectorsByteForByte() throws {
+    @Test("CENC MP4 full decryption matches golden vectors byte for byte")
+    func cencMP4FullDecryptionMatchesGoldenVectorsByteForByte() throws {
         let golden = try loadGoldenJSON()
-        let cenc = try XCTUnwrap(golden["cencMp4"] as? [String: Any])
-        let key = Data(try XCTUnwrap(CryptoPrimitives.fromHex(try XCTUnwrap(cenc["keyHex"] as? String))))
+        let cenc = try #require(golden["cencMp4"] as? [String: Any])
+        let keyHex = try #require(cenc["keyHex"] as? String)
+        let keyBytes = try #require(CryptoPrimitives.fromHex(keyHex))
+        let key = Data(keyBytes)
 
         for variantName in ["moovFirst", "moovLastCo64", "simpleMoovLast"] {
-            let entry = try XCTUnwrap(cenc[variantName] as? [String: Any])
-            let enc = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(entry["encryptedBase64"] as? String)))
-            let expectedDec = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(entry["decryptedBase64"] as? String)))
+            let entry = try #require(cenc[variantName] as? [String: Any])
+            let encB64 = try #require(entry["encryptedBase64"] as? String)
+            let decB64 = try #require(entry["decryptedBase64"] as? String)
+            let enc = try #require(Data(base64Encoded: encB64))
+            let expectedDec = try #require(Data(base64Encoded: decB64))
 
             let actual = try CENCMP4Decryptor.decryptMP4Buffer(enc, key: key)
-            XCTAssertEqual(actual, expectedDec, "CENC full decrypt mismatch for \(variantName)")
+            #expect(actual == expectedDec, "CENC full decrypt mismatch for \(variantName)")
         }
     }
 
-    func testCENCMP4StreamingPlanAndMisalignedChunkDecryptMatchFullOutput() throws {
+    @Test("CENC MP4 streaming plan and misaligned chunk decrypt match full output")
+    func cencMP4StreamingPlanAndMisalignedChunkDecryptMatchFullOutput() throws {
         let golden = try loadGoldenJSON()
-        let cenc = try XCTUnwrap(golden["cencMp4"] as? [String: Any])
-        let keyBytes = try XCTUnwrap(CryptoPrimitives.fromHex(try XCTUnwrap(cenc["keyHex"] as? String)))
-        let co64 = try XCTUnwrap(cenc["moovLastCo64"] as? [String: Any])
-        let enc = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(co64["encryptedBase64"] as? String)))
-        let expectedDec = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(co64["decryptedBase64"] as? String)))
-        let expectedPlanSize = try XCTUnwrap(co64["planTotalSize"] as? Int)
-        let expectedSegCount = try XCTUnwrap(co64["planSegmentCount"] as? Int)
+        let cenc = try #require(golden["cencMp4"] as? [String: Any])
+        let keyHex = try #require(cenc["keyHex"] as? String)
+        let keyBytes = try #require(CryptoPrimitives.fromHex(keyHex))
+        let co64 = try #require(cenc["moovLastCo64"] as? [String: Any])
+        let encB64 = try #require(co64["encryptedBase64"] as? String)
+        let decB64 = try #require(co64["decryptedBase64"] as? String)
+        let enc = try #require(Data(base64Encoded: encB64))
+        let expectedDec = try #require(Data(base64Encoded: decB64))
+        let expectedPlanSize = try #require(co64["planTotalSize"] as? Int)
+        let expectedSegCount = try #require(co64["planSegmentCount"] as? Int)
 
         let bytes = Array(enc)
         var topBoxes: [MP4TopBox] = []
@@ -48,13 +58,13 @@ final class MediaAndServerTests: XCTestCase {
             topBoxes.append(MP4TopBox(offset: off, size: sz, type: typ))
             off += sz
         }
-        let moov = try XCTUnwrap(topBoxes.first { $0.type == "moov" })
+        let moov = try #require(topBoxes.first { $0.type == "moov" })
         let moovData = enc.subdata(in: moov.offset..<(moov.offset + moov.size))
 
         let plan = try CENCMP4Decryptor.createStreamingPlan(metadata: moovData, topBoxes: topBoxes, totalSize: enc.count)
-        XCTAssertEqual(plan.totalSize, expectedPlanSize)
-        XCTAssertEqual(plan.segments.count, expectedSegCount)
-        XCTAssertTrue(plan.encrypted)
+        #expect(plan.totalSize == expectedPlanSize)
+        #expect(plan.segments.count == expectedSegCount)
+        #expect(plan.encrypted)
 
         // Reassemble entire output using misaligned 7-byte chunks to exercise mid-block AES-CTR skipping
         var reassembled = Data()
@@ -72,64 +82,68 @@ final class MediaAndServerTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(reassembled, expectedDec)
+        #expect(reassembled == expectedDec)
     }
 
-    func testLoopbackMediaServerRangeAndTokenAuth() async throws {
+    @Test("Loopback media server supports Range, HEAD, 403 token auth, and 416")
+    func loopbackMediaServerRangeAndTokenAuth() async throws {
         let payload = Data((0..<4096).map { UInt8($0 & 0xFF) })
         let server = LoopbackMediaServer()
         defer { server.stop() }
 
         let source = InMemoryMediaSource(data: payload)
         let url = try await server.register(streamId: "ep1", source: source)
-        XCTAssertTrue(url.absoluteString.hasPrefix("http://127.0.0.1:"))
+        #expect(url.absoluteString.hasPrefix("http://127.0.0.1:"))
 
         // 1. HEAD request
         var headReq = URLRequest(url: url)
         headReq.httpMethod = "HEAD"
         let (_, headResp) = try await URLSession.shared.data(for: headReq)
-        let headHTTP = try XCTUnwrap(headResp as? HTTPURLResponse)
-        XCTAssertEqual(headHTTP.statusCode, 200)
-        XCTAssertEqual(headHTTP.value(forHTTPHeaderField: "Accept-Ranges"), "bytes")
-        XCTAssertEqual(headHTTP.value(forHTTPHeaderField: "Content-Length"), "4096")
+        let headHTTP = try #require(headResp as? HTTPURLResponse)
+        #expect(headHTTP.statusCode == 200)
+        #expect(headHTTP.value(forHTTPHeaderField: "Accept-Ranges") == "bytes")
+        #expect(headHTTP.value(forHTTPHeaderField: "Content-Length") == "4096")
 
         // 2. AVPlayer CoreMedia 2-byte initial probe (Range: bytes=0-1)
         var probeReq = URLRequest(url: url)
         probeReq.setValue("bytes=0-1", forHTTPHeaderField: "Range")
         let (probeData, probeResp) = try await URLSession.shared.data(for: probeReq)
-        let probeHTTP = try XCTUnwrap(probeResp as? HTTPURLResponse)
-        XCTAssertEqual(probeHTTP.statusCode, 206)
-        XCTAssertEqual(probeHTTP.value(forHTTPHeaderField: "Content-Range"), "bytes 0-1/4096")
-        XCTAssertEqual(probeData, payload.subdata(in: 0..<2))
+        let probeHTTP = try #require(probeResp as? HTTPURLResponse)
+        #expect(probeHTTP.statusCode == 206)
+        #expect(probeHTTP.value(forHTTPHeaderField: "Content-Range") == "bytes 0-1/4096")
+        #expect(probeData == payload.subdata(in: 0..<2))
 
         // 3. Mid-stream range request
         var midReq = URLRequest(url: url)
         midReq.setValue("bytes=100-355", forHTTPHeaderField: "Range")
         let (midData, midResp) = try await URLSession.shared.data(for: midReq)
-        let midHTTP = try XCTUnwrap(midResp as? HTTPURLResponse)
-        XCTAssertEqual(midHTTP.statusCode, 206)
-        XCTAssertEqual(midData, payload.subdata(in: 100..<356))
+        let midHTTP = try #require(midResp as? HTTPURLResponse)
+        #expect(midHTTP.statusCode == 206)
+        #expect(midData == payload.subdata(in: 100..<356))
 
         // 4. Invalid token -> 403 Forbidden
         let badURL = URL(string: "http://127.0.0.1:\(server.port)/stream/wrong-token/ep1.mp4")!
         let (_, badResp) = try await URLSession.shared.data(from: badURL)
-        XCTAssertEqual((badResp as? HTTPURLResponse)?.statusCode, 403)
+        #expect((badResp as? HTTPURLResponse)?.statusCode == 403)
 
         // 5. Out-of-bounds Range -> 416
         var oobReq = URLRequest(url: url)
         oobReq.setValue("bytes=5000-6000", forHTTPHeaderField: "Range")
         let (_, oobResp) = try await URLSession.shared.data(for: oobReq)
-        XCTAssertEqual((oobResp as? HTTPURLResponse)?.statusCode, 416)
+        #expect((oobResp as? HTTPURLResponse)?.statusCode == 416)
     }
 
-    func testWebMediaGuardRejectsPrivateAndLocalHosts() {
-        XCTAssertTrue(WebMediaGuard.isPublicMediaURL("https://v3-default.fqnovelvod.com/video/sample.mp4"))
-        XCTAssertTrue(WebMediaGuard.isTrustedMediaDomain("v3-default.fqnovelvod.com"))
-        XCTAssertFalse(WebMediaGuard.isPublicMediaURL("http://127.0.0.1:8899/api/test"))
-        XCTAssertFalse(WebMediaGuard.isPublicMediaURL("http://192.168.1.10/video.mp4"))
-        XCTAssertFalse(WebMediaGuard.isPublicMediaURL("http://localhost/video.mp4"))
-        XCTAssertFalse(WebMediaGuard.isPublicMediaURL("file:///etc/passwd"))
-        XCTAssertThrowsError(try WebMediaGuard.checkedHTTPSURL("http://api5-normal-lq.fqnovel.com/test", allowedDomains: ["fqnovel.com"]))
-        XCTAssertNoThrow(try WebMediaGuard.checkedHTTPSURL("https://api5-normal-lq.fqnovel.com/test", allowedDomains: ["fqnovel.com"]))
+    @Test("WebMediaGuard rejects private and local hosts")
+    func webMediaGuardRejectsPrivateAndLocalHosts() throws {
+        #expect(WebMediaGuard.isPublicMediaURL("https://v3-default.fqnovelvod.com/video/sample.mp4"))
+        #expect(WebMediaGuard.isTrustedMediaDomain("v3-default.fqnovelvod.com"))
+        #expect(!WebMediaGuard.isPublicMediaURL("http://127.0.0.1:8899/api/test"))
+        #expect(!WebMediaGuard.isPublicMediaURL("http://192.168.1.10/video.mp4"))
+        #expect(!WebMediaGuard.isPublicMediaURL("http://localhost/video.mp4"))
+        #expect(!WebMediaGuard.isPublicMediaURL("file:///etc/passwd"))
+        #expect(throws: (any Error).self) {
+            _ = try WebMediaGuard.checkedHTTPSURL("http://api5-normal-lq.fqnovel.com/test", allowedDomains: ["fqnovel.com"])
+        }
+        _ = try WebMediaGuard.checkedHTTPSURL("https://api5-normal-lq.fqnovel.com/test", allowedDomains: ["fqnovel.com"])
     }
 }
