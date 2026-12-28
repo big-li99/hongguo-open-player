@@ -12,45 +12,91 @@ struct EpisodePickerSheet: View {
 
     @ObservedObject var controller: DualSlotPlayerController
     let initialMode: Mode
+    var isDrawer: Bool = false
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var mode: Mode = .episodes
     @State private var selectedGroupIndex: Int = 0
 
     private let groupSize = 30
-    private let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 5)
+
+    private var gridColumns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: 10), count: isDrawer ? 4 : 5)
+    }
+
+    private func closePanel() {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 12) {
-                if controller.relatedSeasons.count > 1 {
-                    Picker("面板模式", selection: $mode) {
-                        Text("分集列表").tag(Mode.episodes)
-                        Text("系列全季 (\(controller.relatedSeasons.count))").tag(Mode.seasons)
+        Group {
+            if isDrawer {
+                VStack(spacing: 12) {
+                    HStack(spacing: 10) {
+                        Text(controller.seriesDetail?.seriesTitle ?? "选集")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Spacer()
+                        Button {
+                            closePanel()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.bold))
+                                .foregroundColor(.white.opacity(0.9))
+                                .frame(width: 28, height: 28)
+                                .background(.white.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .pickerStyle(.segmented)
                     .padding(.horizontal, 16)
-                }
+                    .padding(.top, 14)
 
-                switch mode {
-                case .episodes:
-                    episodesContent
-                case .seasons:
-                    seasonsContent
+                    pickerContent
                 }
-            }
-            .padding(.top, 8)
-            .navigationTitle(controller.seriesDetail?.seriesTitle ?? "选集")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("关闭") { dismiss() }
+            } else {
+                NavigationStack {
+                    pickerContent
+                        .padding(.top, 8)
+                        .navigationTitle(controller.seriesDetail?.seriesTitle ?? "选集")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarTrailing) {
+                                Button("关闭") { closePanel() }
+                            }
+                        }
                 }
             }
         }
         .onAppear {
             mode = (initialMode == .seasons && controller.relatedSeasons.count > 1) ? .seasons : .episodes
             selectedGroupIndex = controller.currentEpisodeIndex / groupSize
+        }
+    }
+
+    @ViewBuilder
+    private var pickerContent: some View {
+        VStack(spacing: 12) {
+            if controller.relatedSeasons.count > 1 {
+                Picker("面板模式", selection: $mode) {
+                    Text("分集列表").tag(Mode.episodes)
+                    Text("系列全季 (\(controller.relatedSeasons.count))").tag(Mode.seasons)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+            }
+
+            switch mode {
+            case .episodes:
+                episodesContent
+            case .seasons:
+                seasonsContent
+            }
         }
     }
 
@@ -99,7 +145,7 @@ struct EpisodePickerSheet: View {
 
                         Button {
                             controller.playEpisode(at: idx)
-                            dismiss()
+                            closePanel()
                         } label: {
                             ZStack(alignment: .topTrailing) {
                                 VStack(spacing: 2) {
@@ -136,54 +182,71 @@ struct EpisodePickerSheet: View {
         }
     }
 
+    @ViewBuilder
     private var seasonsContent: some View {
-        List {
-            ForEach(controller.relatedSeasons) { season in
-                let isCurrent = season.seriesId == controller.seriesDetail?.seriesId
-                Button {
-                    if !isCurrent {
-                        controller.switchSeason(season)
+        if isDrawer {
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(controller.relatedSeasons) { season in
+                        seasonRow(season)
+                            .padding(.horizontal, 16)
                     }
-                    dismiss()
-                } label: {
-                    HStack(spacing: 12) {
-                        PosterImageView(urlString: season.cover, cornerRadius: 6)
-                            .frame(width: 48, height: 64)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text(season.seasonLabel)
-                                    .font(.caption.weight(.bold))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(isCurrent ? Theme.accent : Color.secondary.opacity(0.45), in: Capsule())
-
-                                if isCurrent {
-                                    Text("当前在看")
-                                        .font(.caption2)
-                                        .foregroundColor(Theme.accent)
-                                }
-                            }
-
-                            Text(season.seriesTitle)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(.primary)
-                                .lineLimit(2)
-
-                            if season.total > 0 {
-                                Text("共 \(season.total) 集")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                        Spacer()
-                    }
-                    .padding(.vertical, 4)
                 }
-                .buttonStyle(.plain)
+                .padding(.bottom, 24)
             }
+        } else {
+            List {
+                ForEach(controller.relatedSeasons) { season in
+                    seasonRow(season)
+                }
+            }
+            .listStyle(.plain)
         }
-        .listStyle(.plain)
+    }
+
+    private func seasonRow(_ season: RelatedSeason) -> some View {
+        let isCurrent = season.seriesId == controller.seriesDetail?.seriesId
+        return Button {
+            if !isCurrent {
+                controller.switchSeason(season)
+            }
+            closePanel()
+        } label: {
+            HStack(spacing: 12) {
+                PosterImageView(urlString: season.cover, cornerRadius: 6)
+                    .frame(width: 48, height: 64)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(season.seasonLabel)
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(isCurrent ? Theme.accent : Color.secondary.opacity(0.45), in: Capsule())
+
+                        if isCurrent {
+                            Text("当前在看")
+                                .font(.caption2)
+                                .foregroundColor(Theme.accent)
+                        }
+                    }
+
+                    Text(season.seriesTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(2)
+
+                    if season.total > 0 {
+                        Text("共 \(season.total) 集")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                Spacer()
+            }
+            .padding(.vertical, 4)
+        }
+        .buttonStyle(.plain)
     }
 }

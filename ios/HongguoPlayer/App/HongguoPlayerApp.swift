@@ -2,9 +2,24 @@
 
 import HongguoCore
 import SwiftUI
+#if os(iOS)
+import UIKit
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        OrientationManager.shared.supportedInterfaceOrientations
+    }
+}
+#endif
 
 @main
 struct HongguoPlayerApp: App {
+    #if os(iOS)
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    #endif
     @StateObject private var env = AppEnvironment()
     @Environment(\.scenePhase) private var scenePhase
 

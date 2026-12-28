@@ -30,6 +30,9 @@ final class DualSlotPlayerController: ObservableObject {
     @Published var playbackRate: Float = 1.0
     @Published var isLongPressBoostActive: Bool = false
     @Published var fitMode: String = "cover"
+    @Published var landscapeFitModeOverride: String?
+    @Published var videoAspectMetrics: VideoAspectMetrics?
+    @Published var isLandscapeVideo: Bool = false
     @Published var autoNextEpisode: Bool = true
 
     @Published var danmakuItems: [DanmakuItem] = []
@@ -39,6 +42,17 @@ final class DualSlotPlayerController: ObservableObject {
 
     var activePlayer: AVPlayer { activeSlot == 0 ? slotA : slotB }
     var standbyPlayer: AVPlayer { activeSlot == 0 ? slotB : slotA }
+
+    var effectiveFitMode: String {
+        if isLandscapeVideo {
+            return landscapeFitModeOverride ?? "contain"
+        }
+        return fitMode
+    }
+
+    var videoAspectRatio: Double {
+        videoAspectMetrics?.aspectRatio ?? (16.0 / 9.0)
+    }
 
     var currentEpisode: EpisodeItem? {
         guard let detail = seriesDetail,
@@ -67,6 +81,7 @@ final class DualSlotPlayerController: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
+    private var presentationSizeObservation: NSKeyValueObservation?
 
     private var lastSavedPositionSec: Double = -10
     private var lastSavedAt: Date = .distantPast
@@ -155,6 +170,11 @@ final class DualSlotPlayerController: ObservableObject {
         danmakuTask?.cancel()
         seasonsTask?.cancel()
         clearStandby()
+
+        let isSwitchingSeries = (seriesDetail?.seriesId != nil && seriesDetail?.seriesId != seriesId)
+        if isSwitchingSeries {
+            landscapeFitModeOverride = nil
+        }
 
         isLoadingDetail = true
         isLoadingEpisode = false
@@ -296,6 +316,7 @@ final class DualSlotPlayerController: ObservableObject {
                 self.activePlayer.isMuted = false
                 self.activePlayer.replaceCurrentItem(with: item)
                 self.currentStream = stream
+                self.updateVideoDimensions(stream: stream, presentationSize: item.presentationSize)
                 if stream.duration > 0 {
                     self.duration = stream.duration
                 }
@@ -344,6 +365,7 @@ final class DualSlotPlayerController: ObservableObject {
         let newActive = activePlayer
         newActive.isMuted = false
         currentStream = stream
+        updateVideoDimensions(stream: stream, presentationSize: newActive.currentItem?.presentationSize ?? .zero)
         if stream.duration > 0 {
             duration = stream.duration
         }
@@ -478,9 +500,36 @@ final class DualSlotPlayerController: ObservableObject {
     }
 
     func toggleFitMode() {
-        fitMode = (fitMode == "cover") ? "contain" : "cover"
-        env?.updatePreferences { $0.fitMode = self.fitMode }
-        showToast(fitMode == "cover" ? "铺满屏幕" : "完整适应")
+        if isLandscapeVideo {
+            let next = (effectiveFitMode == "cover") ? "contain" : "cover"
+            landscapeFitModeOverride = next
+            showToast(next == "cover" ? "铺满屏幕" : "完整适应")
+        } else {
+            fitMode = (fitMode == "cover") ? "contain" : "cover"
+            env?.updatePreferences { $0.fitMode = self.fitMode }
+            showToast(fitMode == "cover" ? "铺满屏幕" : "完整适应")
+        }
+    }
+
+    func resetLandscapeFitOverride() {
+        landscapeFitModeOverride = nil
+    }
+
+    private func updateVideoDimensions(stream: PreparedStream?, presentationSize: CGSize) {
+        guard let metrics = VideoAspectMetrics.resolve(
+            streamWidth: stream?.width ?? 0,
+            streamHeight: stream?.height ?? 0,
+            presentationWidth: Double(presentationSize.width),
+            presentationHeight: Double(presentationSize.height)
+        ) else {
+            return
+        }
+        let wasLandscape = isLandscapeVideo
+        videoAspectMetrics = metrics
+        isLandscapeVideo = metrics.isLandscape
+        if wasLandscape != metrics.isLandscape {
+            landscapeFitModeOverride = nil
+        }
     }
 
     func toggleAutoNext() {
@@ -557,6 +606,14 @@ final class DualSlotPlayerController: ObservableObject {
             }
         }
 
+        presentationSizeObservation = item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] observed, _ in
+            let size = observed.presentationSize
+            Task { @MainActor in
+                guard let self else { return }
+                self.updateVideoDimensions(stream: self.currentStream, presentationSize: size)
+            }
+        }
+
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observed, _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -588,6 +645,8 @@ final class DualSlotPlayerController: ObservableObject {
         endObserver = nil
         statusObservation?.invalidate()
         statusObservation = nil
+        presentationSizeObservation?.invalidate()
+        presentationSizeObservation = nil
         timeControlObservation?.invalidate()
         timeControlObservation = nil
     }

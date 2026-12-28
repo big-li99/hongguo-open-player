@@ -20,6 +20,7 @@ struct ImmersivePlayerView: View {
     @State private var showEpisodeSheet = false
     @State private var episodeSheetInitialMode: EpisodePickerSheet.Mode = .episodes
     @State private var showDanmakuSettings = false
+    @State private var isLandscapeMode = false
 
     // Gesture state
     private enum DragAxis { case none, horizontal, vertical }
@@ -36,8 +37,36 @@ struct ImmersivePlayerView: View {
 
     private let rateChoices: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
 
+    private var portraitEpisodeSheetBinding: Binding<Bool> {
+        Binding(
+            get: { showEpisodeSheet && !isLandscapeMode },
+            set: { presented in
+                if !presented && !isLandscapeMode {
+                    showEpisodeSheet = false
+                    scheduleHUDAutoHide()
+                }
+            }
+        )
+    }
+
+    private var portraitDanmakuSheetBinding: Binding<Bool> {
+        Binding(
+            get: { showDanmakuSettings && !isLandscapeMode },
+            set: { presented in
+                if !presented && !isLandscapeMode {
+                    showDanmakuSettings = false
+                    scheduleHUDAutoHide()
+                }
+            }
+        )
+    }
+
     var body: some View {
         GeometryReader { geo in
+            let isLandscapeLayout = geo.size.width > geo.size.height
+            let danmakuTopPadding: CGFloat = isLandscapeLayout ? 16 : max(geo.safeAreaInsets.top + 48, 64)
+            let danmakuHorizontalPadding: CGFloat = isLandscapeLayout ? max(geo.safeAreaInsets.leading, geo.safeAreaInsets.trailing) : 0
+
             ZStack {
                 Color.black.ignoresSafeArea()
 
@@ -46,10 +75,10 @@ struct ImmersivePlayerView: View {
                     slotA: controller.slotA,
                     slotB: controller.slotB,
                     activeSlot: controller.activeSlot,
-                    fitMode: controller.fitMode
+                    fitMode: controller.effectiveFitMode
                 )
                 .ignoresSafeArea()
-                .offset(y: verticalDragOffset * 0.35)
+                .offset(y: isLandscapeLayout ? 0 : verticalDragOffset * 0.35)
                 #endif
 
                 // Danmaku overlay in upper safe band
@@ -64,30 +93,63 @@ struct ImmersivePlayerView: View {
                         opacity: env.preferences.danmakuOpacity ?? 0.85,
                         revision: controller.danmakuRevision
                     )
-                    .padding(.top, max(geo.safeAreaInsets.top + 48, 64))
+                    .padding(.top, danmakuTopPadding)
+                    .padding(.horizontal, danmakuHorizontalPadding)
                     Spacer()
                 }
                 .ignoresSafeArea()
 
                 // Gesture capture layer (below HUD controls)
-                gestureSurface(size: geo.size)
+                gestureSurface(size: geo.size, isLandscape: isLandscapeLayout)
 
                 // Center status overlays (loading / error / scrub / vertical swipe / 2x boost / toast)
-                centerOverlays
+                centerOverlays(isLandscape: isLandscapeLayout)
 
                 // Top & bottom interactive HUD
                 if showHUD {
-                    hudOverlay
+                    hudOverlay(isLandscape: isLandscapeLayout)
+                        .transition(.opacity)
+                }
+
+                // Persistent portrait "全屏观看" capsule below landscape video
+                if shouldShowFullscreenPrompt(isLandscape: isLandscapeLayout) {
+                    fullscreenPromptOverlay(geo: geo)
+                        .transition(.opacity)
+                }
+
+                // Landscape right-side translucent drawer for Episodes / Danmaku Settings
+                if isLandscapeLayout && (showEpisodeSheet || showDanmakuSettings) {
+                    landscapeDrawerOverlay(geo: geo)
                         .transition(.opacity)
                 }
             }
             .animation(.easeInOut(duration: 0.2), value: showHUD)
+            .animation(.easeInOut(duration: 0.22), value: showEpisodeSheet)
+            .animation(.easeInOut(duration: 0.22), value: showDanmakuSettings)
             .statusBarHidden(!showHUD)
+            .persistentSystemOverlays(showHUD ? .automatic : .hidden)
+            .onAppear {
+                isLandscapeMode = isLandscapeLayout
+            }
+            .onChange(of: geo.size) { newSize in
+                let nowLandscape = newSize.width > newSize.height
+                if nowLandscape != isLandscapeMode {
+                    isLandscapeMode = nowLandscape
+                    if nowLandscape {
+                        dragAxis = .none
+                        verticalDragOffset = 0
+                    }
+                    if controller.isLandscapeVideo {
+                        controller.resetLandscapeFitOverride()
+                    }
+                }
+            }
         }
         .onAppear {
             #if os(iOS)
             UIApplication.shared.isIdleTimerDisabled = true
             #endif
+            OrientationManager.shared.enterPlayer(isLandscapeVideo: controller.isLandscapeVideo)
             controller.start(request: request, env: env)
             scheduleHUDAutoHide()
         }
@@ -96,7 +158,11 @@ struct ImmersivePlayerView: View {
             UIApplication.shared.isIdleTimerDisabled = false
             #endif
             hudHideTask?.cancel()
+            OrientationManager.shared.exitPlayer()
             controller.teardown()
+        }
+        .onChange(of: controller.isLandscapeVideo) { isLandscape in
+            OrientationManager.shared.updateVideoIsLandscape(isLandscape)
         }
         .onChange(of: scenePhase) { newPhase in
             switch newPhase {
@@ -116,13 +182,13 @@ struct ImmersivePlayerView: View {
                 showHUD = true
             }
         }
-        .sheet(isPresented: $showEpisodeSheet) {
+        .sheet(isPresented: portraitEpisodeSheetBinding) {
             EpisodePickerSheet(controller: controller, initialMode: episodeSheetInitialMode)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
                 .preferredColorScheme(.dark)
         }
-        .sheet(isPresented: $showDanmakuSettings) {
+        .sheet(isPresented: portraitDanmakuSheetBinding) {
             DanmakuQuickSettingsSheet()
                 .environmentObject(env)
                 .presentationDetents([.height(340)])
@@ -131,9 +197,111 @@ struct ImmersivePlayerView: View {
         }
     }
 
+    // MARK: - Portrait Fullscreen Prompt
+
+    private func shouldShowFullscreenPrompt(isLandscape: Bool) -> Bool {
+        OrientationManager.shared.isPhone
+            && !isLandscape
+            && controller.isLandscapeVideo
+            && controller.errorMessage == nil
+            && !controller.isLoadingDetail
+            && !controller.isLoadingEpisode
+            && !isScrubbingGesture
+            && !(dragAxis == .vertical && abs(verticalDragOffset) > 28)
+            && !showEpisodeSheet
+            && !showDanmakuSettings
+    }
+
+    private func fullscreenPromptOverlay(geo: GeometryProxy) -> some View {
+        let fullWidth = Double(geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing)
+        let centerY = FullscreenPromptLayout.promptCenterY(
+            safeAreaHeight: Double(geo.size.height),
+            safeAreaTop: Double(geo.safeAreaInsets.top),
+            safeAreaBottom: Double(geo.safeAreaInsets.bottom),
+            fullWidth: fullWidth,
+            videoAspectRatio: controller.videoAspectRatio,
+            isCoverMode: controller.effectiveFitMode == "cover",
+            hudVisible: showHUD
+        )
+
+        return Button {
+            OrientationManager.shared.enterManualFullscreen()
+            scheduleHUDAutoHide()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.caption.weight(.semibold))
+                Text("全屏观看")
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundColor(.white.opacity(0.92))
+            .padding(.horizontal, 14)
+            .frame(height: CGFloat(FullscreenPromptLayout.buttonHeight))
+            .background(.black.opacity(0.55), in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(.white.opacity(0.28), lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+        .position(x: geo.size.width * 0.5, y: CGFloat(centerY))
+    }
+
+    // MARK: - Landscape Right-Side Drawer
+
+    private func landscapeDrawerOverlay(geo: GeometryProxy) -> some View {
+        let drawerWidth = min(max(geo.size.width * 0.42, 300), 420)
+        return ZStack(alignment: .trailing) {
+            Color.black.opacity(0.35)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    closeLandscapeDrawers()
+                }
+
+            Group {
+                if showEpisodeSheet {
+                    EpisodePickerSheet(
+                        controller: controller,
+                        initialMode: episodeSheetInitialMode,
+                        isDrawer: true,
+                        onClose: closeLandscapeDrawers
+                    )
+                } else if showDanmakuSettings {
+                    DanmakuQuickSettingsSheet(
+                        isDrawer: true,
+                        onClose: closeLandscapeDrawers
+                    )
+                    .environmentObject(env)
+                }
+            }
+            .frame(width: drawerWidth)
+            .frame(maxHeight: .infinity)
+            .background(
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(.ultraThinMaterial)
+                    Color.black.opacity(0.55)
+                    Rectangle()
+                        .fill(.white.opacity(0.14))
+                        .frame(width: 0.5)
+                }
+                .ignoresSafeArea(edges: [.vertical, .trailing])
+            )
+            .preferredColorScheme(.dark)
+            .transition(.move(edge: .trailing))
+        }
+    }
+
+    private func closeLandscapeDrawers() {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            showEpisodeSheet = false
+            showDanmakuSettings = false
+        }
+        scheduleHUDAutoHide()
+    }
+
     // MARK: - Gesture Surface
 
-    private func gestureSurface(size: CGSize) -> some View {
+    private func gestureSurface(size: CGSize, isLandscape: Bool) -> some View {
         Color.clear
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
@@ -166,7 +334,7 @@ struct ImmersivePlayerView: View {
                         let dy = value.translation.height
 
                         if dragAxis == .none {
-                            if abs(dy) > abs(dx) * 1.15 && abs(dy) > 16 {
+                            if !isLandscape && abs(dy) > abs(dx) * 1.15 && abs(dy) > 16 {
                                 dragAxis = .vertical
                             } else if abs(dx) > abs(dy) * 1.15 && abs(dx) > 16 {
                                 dragAxis = .horizontal
@@ -179,7 +347,9 @@ struct ImmersivePlayerView: View {
 
                         switch dragAxis {
                         case .vertical:
-                            verticalDragOffset = max(-140, min(140, dy))
+                            if !isLandscape {
+                                verticalDragOffset = max(-140, min(140, dy))
+                            }
                         case .horizontal:
                             let span = min(max(controller.duration, 60), 180)
                             let delta = Double(dx / max(size.width, 240)) * span
@@ -202,11 +372,13 @@ struct ImmersivePlayerView: View {
 
                         switch dragAxis {
                         case .vertical:
-                            let dy = value.translation.height
-                            if dy <= -65 {
-                                _ = controller.nextEpisode()
-                            } else if dy >= 65 {
-                                _ = controller.previousEpisode()
+                            if !isLandscape {
+                                let dy = value.translation.height
+                                if dy <= -65 {
+                                    _ = controller.nextEpisode()
+                                } else if dy >= 65 {
+                                    _ = controller.previousEpisode()
+                                }
                             }
                         case .horizontal:
                             if abs(scrubDeltaSeconds) >= 0.5 {
@@ -221,7 +393,7 @@ struct ImmersivePlayerView: View {
 
     // MARK: - Center Overlays
 
-    private var centerOverlays: some View {
+    private func centerOverlays(isLandscape: Bool) -> some View {
         ZStack {
             // 2.0x Long Press Indicator
             if controller.isLongPressBoostActive {
@@ -235,7 +407,7 @@ struct ImmersivePlayerView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(.black.opacity(0.72), in: Capsule())
-                    .padding(.top, 90)
+                    .padding(.top, isLandscape ? 24 : 90)
                     Spacer()
                 }
             }
@@ -256,8 +428,8 @@ struct ImmersivePlayerView: View {
                 .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
 
-            // Vertical Swipe Hint
-            if dragAxis == .vertical && abs(verticalDragOffset) > 28 {
+            // Vertical Swipe Hint (portrait only)
+            if !isLandscape && dragAxis == .vertical && abs(verticalDragOffset) > 28 {
                 let swipingUp = verticalDragOffset < 0
                 let hasNext = (controller.seriesDetail?.episodes.count ?? 0) > controller.currentEpisodeIndex + 1
                 let hasPrev = controller.currentEpisodeIndex > 0
@@ -344,7 +516,7 @@ struct ImmersivePlayerView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(.black.opacity(0.75), in: Capsule())
-                        .padding(.bottom, 130)
+                        .padding(.bottom, isLandscape ? 92 : 130)
                 }
                 .allowsHitTesting(false)
             }
@@ -353,18 +525,23 @@ struct ImmersivePlayerView: View {
 
     // MARK: - Top & Bottom HUD
 
-    private var hudOverlay: some View {
+    private func hudOverlay(isLandscape: Bool) -> some View {
         VStack(spacing: 0) {
-            topBar
+            topBar(isLandscape: isLandscape)
             Spacer()
-            bottomBar
+            bottomBar(isLandscape: isLandscape)
         }
     }
 
-    private var topBar: some View {
+    private func topBar(isLandscape: Bool) -> some View {
         HStack(spacing: 10) {
             Button {
-                dismiss()
+                if OrientationManager.shared.isPhone && isLandscape {
+                    OrientationManager.shared.exitFullscreenToPortrait()
+                    scheduleHUDAutoHide()
+                } else {
+                    dismiss()
+                }
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.title3.weight(.semibold))
@@ -406,6 +583,7 @@ struct ImmersivePlayerView: View {
             if controller.relatedSeasons.count > 1 {
                 Button {
                     episodeSheetInitialMode = .seasons
+                    showDanmakuSettings = false
                     showEpisodeSheet = true
                     hudHideTask?.cancel()
                 } label: {
@@ -435,8 +613,8 @@ struct ImmersivePlayerView: View {
                     .background(.black.opacity(0.42), in: Circle())
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
+        .padding(.horizontal, isLandscape ? 18 : 14)
+        .padding(.top, isLandscape ? 10 : 8)
         .padding(.bottom, 18)
         .background(
             LinearGradient(
@@ -444,12 +622,14 @@ struct ImmersivePlayerView: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .ignoresSafeArea(edges: .top)
+            .ignoresSafeArea(edges: [.top, .horizontal])
         )
     }
 
-    private var bottomBar: some View {
-        VStack(spacing: 10) {
+    private func bottomBar(isLandscape: Bool) -> some View {
+        let hasNextEpisode = (controller.seriesDetail?.episodes.count ?? 0) > controller.currentEpisodeIndex + 1
+
+        return VStack(spacing: 10) {
             // Seek slider + time labels
             HStack(spacing: 10) {
                 Text(TimeFormat.clock(isDraggingSlider ? sliderValue : controller.currentTime))
@@ -483,13 +663,27 @@ struct ImmersivePlayerView: View {
 
             // Controls bar
             HStack(spacing: 0) {
-                Button {
-                    controller.togglePlayPause()
-                } label: {
-                    Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.title3)
-                        .foregroundColor(.white)
-                        .frame(width: 38, height: 34)
+                HStack(spacing: isLandscape ? 6 : 0) {
+                    Button {
+                        controller.togglePlayPause()
+                    } label: {
+                        Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.title3)
+                            .foregroundColor(.white)
+                            .frame(width: 38, height: 34)
+                    }
+
+                    if isLandscape {
+                        Button {
+                            _ = controller.nextEpisode()
+                            scheduleHUDAutoHide()
+                        } label: {
+                            Image(systemName: "forward.end.fill")
+                                .font(.body.weight(.semibold))
+                                .foregroundColor(.white.opacity(hasNextEpisode ? 0.95 : 0.38))
+                                .frame(width: 36, height: 34)
+                        }
+                    }
                 }
 
                 Spacer()
@@ -523,8 +717,8 @@ struct ImmersivePlayerView: View {
                     scheduleHUDAutoHide()
                 } label: {
                     controlChip(
-                        text: controller.fitMode == "cover" ? "铺满" : "适应",
-                        highlighted: controller.fitMode == "contain"
+                        text: controller.effectiveFitMode == "cover" ? "铺满" : "适应",
+                        highlighted: controller.effectiveFitMode == "contain"
                     )
                 }
 
@@ -553,6 +747,7 @@ struct ImmersivePlayerView: View {
 
                     Button {
                         hudHideTask?.cancel()
+                        showEpisodeSheet = false
                         showDanmakuSettings = true
                     } label: {
                         Image(systemName: "slider.horizontal.3")
@@ -568,6 +763,7 @@ struct ImmersivePlayerView: View {
                 // Episodes picker button
                 Button {
                     hudHideTask?.cancel()
+                    showDanmakuSettings = false
                     episodeSheetInitialMode = .episodes
                     showEpisodeSheet = true
                 } label: {
@@ -581,18 +777,33 @@ struct ImmersivePlayerView: View {
                     .padding(.vertical, 6)
                     .background(Theme.accent, in: Capsule())
                 }
+
+                if isLandscape && OrientationManager.shared.isPhone {
+                    Spacer()
+
+                    Button {
+                        OrientationManager.shared.exitFullscreenToPortrait()
+                        scheduleHUDAutoHide()
+                    } label: {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .font(.body.weight(.semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 34, height: 34)
+                            .background(.white.opacity(0.14), in: Circle())
+                    }
+                }
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, isLandscape ? 18 : 14)
         .padding(.top, 20)
-        .padding(.bottom, 12)
+        .padding(.bottom, isLandscape ? 10 : 12)
         .background(
             LinearGradient(
                 colors: [.clear, .black.opacity(0.82)],
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .ignoresSafeArea(edges: .bottom)
+            .ignoresSafeArea(edges: [.bottom, .horizontal])
         )
     }
 
@@ -633,61 +844,160 @@ struct ImmersivePlayerView: View {
 }
 
 struct DanmakuQuickSettingsSheet: View {
+    var isDrawer: Bool = false
+    var onClose: (() -> Void)? = nil
+
     @EnvironmentObject private var env: AppEnvironment
     @Environment(\.dismiss) private var dismiss
 
+    private func closePanel() {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
-        NavigationStack {
-            Form {
-                Toggle("开启弹幕", isOn: Binding(
-                    get: { env.preferences.danmakuEnabled ?? true },
-                    set: { on in env.updatePreferences { $0.danmakuEnabled = on } }
-                ))
-
-                Picker("显示行数", selection: Binding(
-                    get: { env.preferences.danmakuRows ?? 3 },
-                    set: { rows in env.updatePreferences { $0.danmakuRows = rows } }
-                )) {
-                    Text("1 行").tag(1)
-                    Text("3 行").tag(3)
-                    Text("5 行").tag(5)
-                }
-                .pickerStyle(.segmented)
-
-                Picker("滚动速度", selection: Binding(
-                    get: { env.preferences.danmakuSpeed ?? "medium" },
-                    set: { speed in env.updatePreferences { $0.danmakuSpeed = speed } }
-                )) {
-                    Text("慢").tag("slow")
-                    Text("中").tag("medium")
-                    Text("快").tag("fast")
-                }
-                .pickerStyle(.segmented)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    let opacity = env.preferences.danmakuOpacity ?? 0.85
-                    HStack {
-                        Text("透明度")
-                        Spacer()
-                        Text("\(Int((opacity * 100).rounded()))%")
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
+        if isDrawer {
+            VStack(spacing: 16) {
+                HStack {
+                    Text("弹幕设置")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Button {
+                        closePanel()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.white.opacity(0.9))
+                            .frame(width: 28, height: 28)
+                            .background(.white.opacity(0.14), in: Circle())
                     }
-                    Slider(
-                        value: Binding(
-                            get: { env.preferences.danmakuOpacity ?? 0.85 },
-                            set: { val in env.updatePreferences { $0.danmakuOpacity = val } }
-                        ),
-                        in: 0.1...1.0,
-                        step: 0.05
-                    )
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        Toggle("开启弹幕", isOn: Binding(
+                            get: { env.preferences.danmakuEnabled ?? true },
+                            set: { on in env.updatePreferences { $0.danmakuEnabled = on } }
+                        ))
+                        .tint(Theme.accent)
+                        .foregroundColor(.white)
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("显示行数")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.white.opacity(0.8))
+                            Picker("显示行数", selection: Binding(
+                                get: { env.preferences.danmakuRows ?? 3 },
+                                set: { rows in env.updatePreferences { $0.danmakuRows = rows } }
+                            )) {
+                                Text("1 行").tag(1)
+                                Text("3 行").tag(3)
+                                Text("5 行").tag(5)
+                            }
+                            .pickerStyle(.segmented)
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("滚动速度")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.white.opacity(0.8))
+                            Picker("滚动速度", selection: Binding(
+                                get: { env.preferences.danmakuSpeed ?? "medium" },
+                                set: { speed in env.updatePreferences { $0.danmakuSpeed = speed } }
+                            )) {
+                                Text("慢").tag("slow")
+                                Text("中").tag("medium")
+                                Text("快").tag("fast")
+                            }
+                            .pickerStyle(.segmented)
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            let opacity = env.preferences.danmakuOpacity ?? 0.85
+                            HStack {
+                                Text("透明度")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.white.opacity(0.8))
+                                Spacer()
+                                Text("\(Int((opacity * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundColor(.white.opacity(0.75))
+                            }
+                            Slider(
+                                value: Binding(
+                                    get: { env.preferences.danmakuOpacity ?? 0.85 },
+                                    set: { val in env.updatePreferences { $0.danmakuOpacity = val } }
+                                ),
+                                in: 0.1...1.0,
+                                step: 0.05
+                            )
+                            .tint(Theme.accent)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 24)
                 }
             }
-            .navigationTitle("弹幕设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { dismiss() }
+        } else {
+            NavigationStack {
+                Form {
+                    Toggle("开启弹幕", isOn: Binding(
+                        get: { env.preferences.danmakuEnabled ?? true },
+                        set: { on in env.updatePreferences { $0.danmakuEnabled = on } }
+                    ))
+
+                    Picker("显示行数", selection: Binding(
+                        get: { env.preferences.danmakuRows ?? 3 },
+                        set: { rows in env.updatePreferences { $0.danmakuRows = rows } }
+                    )) {
+                        Text("1 行").tag(1)
+                        Text("3 行").tag(3)
+                        Text("5 行").tag(5)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("滚动速度", selection: Binding(
+                        get: { env.preferences.danmakuSpeed ?? "medium" },
+                        set: { speed in env.updatePreferences { $0.danmakuSpeed = speed } }
+                    )) {
+                        Text("慢").tag("slow")
+                        Text("中").tag("medium")
+                        Text("快").tag("fast")
+                    }
+                    .pickerStyle(.segmented)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        let opacity = env.preferences.danmakuOpacity ?? 0.85
+                        HStack {
+                            Text("透明度")
+                            Spacer()
+                            Text("\(Int((opacity * 100).rounded()))%")
+                                .foregroundColor(.secondary)
+                                .monospacedDigit()
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { env.preferences.danmakuOpacity ?? 0.85 },
+                                set: { val in env.updatePreferences { $0.danmakuOpacity = val } }
+                            ),
+                            in: 0.1...1.0,
+                            step: 0.05
+                        )
+                    }
+                }
+                .navigationTitle("弹幕设置")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("完成") { closePanel() }
+                    }
                 }
             }
         }
