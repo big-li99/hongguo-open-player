@@ -189,6 +189,7 @@ struct MediaAndServerTests {
 
         // 4. When previous port is occupied while stopped, ensureHealthy falls back to a new port and marks portChanged
         server.stop()
+        try? await Task.sleep(nanoseconds: 120_000_000)
         let blockerParams = NWParameters.tcp
         blockerParams.allowLocalEndpointReuse = false
         let nwInitialPort = try #require(NWEndpoint.Port(rawValue: initialPort))

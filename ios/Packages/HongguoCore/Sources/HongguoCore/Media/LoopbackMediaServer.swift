@@ -165,10 +165,17 @@ public final class LoopbackMediaServer: @unchecked Sendable {
 
     private func startWithPreferredPortFallback(preferredPort: UInt16?) async throws -> UInt16 {
         if let preferredPort, preferredPort > 0 {
-            do {
-                return try await startListener(preferredPort: preferredPort)
-            } catch {
-                CoreLogger.shared.info("LoopbackServer", "复用原端口 \(preferredPort) 失败，回退至随机端口: \(error.localizedDescription)")
+            for attempt in 0..<3 {
+                do {
+                    return try await startListener(preferredPort: preferredPort)
+                } catch {
+                    if attempt < 2 {
+                        // NWListener.cancel() closes the underlying socket asynchronously; wait briefly before retrying.
+                        try? await Task.sleep(nanoseconds: 80_000_000)
+                        continue
+                    }
+                    CoreLogger.shared.info("LoopbackServer", "复用原端口 \(preferredPort) 失败，回退至随机端口: \(error.localizedDescription)")
+                }
             }
         }
         return try await startListener(preferredPort: nil)
