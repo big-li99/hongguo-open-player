@@ -22,6 +22,7 @@ struct HongguoPlayerApp: App {
     #endif
     @StateObject private var env = AppEnvironment()
     @Environment(\.scenePhase) private var scenePhase
+    @State private var didEnterBackground = false
 
     var body: some Scene {
         WindowGroup {
@@ -35,10 +36,14 @@ struct HongguoPlayerApp: App {
                 .onChange(of: scenePhase) { newPhase in
                     if newPhase == .active {
                         env.configureAudioSession()
-                        Task {
-                            await env.service.handleEnterForeground()
+                        if didEnterBackground {
+                            didEnterBackground = false
+                            Task {
+                                _ = await env.service.handleEnterForeground()
+                            }
                         }
                     } else if newPhase == .background {
+                        didEnterBackground = true
                         Task {
                             await env.service.progressSync.flushPending()
                         }

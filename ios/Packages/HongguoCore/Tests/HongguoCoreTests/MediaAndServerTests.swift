@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import Foundation
+import Network
 import Testing
 @testable import HongguoCore
 
@@ -131,6 +132,108 @@ struct MediaAndServerTests {
         oobReq.setValue("bytes=5000-6000", forHTTPHeaderField: "Range")
         let (_, oobResp) = try await URLSession.shared.data(for: oobReq)
         #expect((oobResp as? HTTPURLResponse)?.statusCode == 416)
+    }
+
+    @Test("Loopback media server health probe, preferred-port restart, occupied-port fallback, and concurrent dedup")
+    func loopbackMediaServerHealthProbePortReuseAndFallback() async throws {
+        let payload = Data((0..<2048).map { UInt8(($0 * 3) & 0xFF) })
+        let server = LoopbackMediaServer()
+        defer { server.stop() }
+
+        // 1. Concurrent ensureRunning deduplicates cleanly to a single port
+        let concurrentPorts = try await withThrowingTaskGroup(of: UInt16.self) { group in
+            for _ in 0..<6 {
+                group.addTask { try await server.ensureRunning() }
+            }
+            var ports: [UInt16] = []
+            for try await p in group { ports.append(p) }
+            return ports
+        }
+        let initialPort = try #require(concurrentPorts.first)
+        #expect(initialPort > 0)
+        #expect(Set(concurrentPorts).count == 1)
+
+        let url = try await server.register(streamId: "ep-bg", source: InMemoryMediaSource(data: payload))
+        #expect(server.isURLMatchingCurrentPort(url))
+
+        // 2. Healthy server passes liveness probe without restarting
+        let healthyResult = try await server.ensureHealthy()
+        #expect(healthyResult.port == initialPort)
+        #expect(!healthyResult.restarted)
+        #expect(!healthyResult.portChanged)
+
+        // 3. After listener is stopped (simulating iOS background socket reclaim), ensureHealthy prefers the same port
+        //    and previously registered sources remain servable on the original URL
+        server.stop()
+        #expect(!server.isRunning)
+        #expect(!server.isURLMatchingCurrentPort(url))
+
+        let recoveredResults = try await withThrowingTaskGroup(of: LoopbackRecoveryResult.self) { group in
+            for _ in 0..<4 {
+                group.addTask { try await server.ensureHealthy() }
+            }
+            var results: [LoopbackRecoveryResult] = []
+            for try await r in group { results.append(r) }
+            return results
+        }
+        let samePortResult = try #require(recoveredResults.first)
+        #expect(samePortResult.restarted)
+        #expect(samePortResult.port == initialPort)
+        #expect(!samePortResult.portChanged)
+        #expect(Set(recoveredResults.map(\.port)).count == 1)
+        #expect(server.isURLMatchingCurrentPort(url))
+
+        let (resumedData, resumedResp) = try await URLSession.shared.data(from: url)
+        #expect((resumedResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(resumedData == payload)
+
+        // 4. When previous port is occupied while stopped, ensureHealthy falls back to a new port and marks portChanged
+        server.stop()
+        let blockerParams = NWParameters.tcp
+        blockerParams.allowLocalEndpointReuse = false
+        let nwInitialPort = try #require(NWEndpoint.Port(rawValue: initialPort))
+        blockerParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwInitialPort)
+        let blocker = try NWListener(using: blockerParams)
+        defer { blocker.cancel() }
+
+        let blockerQueue = DispatchQueue(label: "com.bigli99.hongguo.test-port-blocker")
+        final class BlockerOnce: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            private let continuation: CheckedContinuation<Bool, Never>
+            init(_ continuation: CheckedContinuation<Bool, Never>) { self.continuation = continuation }
+            func resume(_ value: Bool) {
+                let shouldResume = lock.withLock {
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume { continuation.resume(returning: value) }
+            }
+        }
+        let blockerReady: Bool = await withCheckedContinuation { continuation in
+            let once = BlockerOnce(continuation)
+            blocker.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    once.resume(true)
+                case .waiting, .failed, .cancelled:
+                    once.resume(false)
+                default:
+                    break
+                }
+            }
+            blocker.newConnectionHandler = { conn in conn.cancel() }
+            blocker.start(queue: blockerQueue)
+        }
+        #expect(blockerReady)
+
+        let fallbackResult = try await server.ensureHealthy()
+        #expect(fallbackResult.restarted)
+        #expect(fallbackResult.portChanged)
+        #expect(fallbackResult.port > 0)
+        #expect(fallbackResult.port != initialPort)
+        #expect(!server.isURLMatchingCurrentPort(url))
     }
 
     @Test("WebMediaGuard rejects private and local hosts")

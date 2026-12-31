@@ -69,11 +69,24 @@ public actor HongguoService {
         _ = try await loopbackServer.ensureRunning()
     }
 
-    public func handleEnterForeground() async {
+    @discardableResult
+    public func handleEnterForeground() async -> LoopbackRecoveryResult {
         do {
-            try await ensureMediaServerRunning()
+            let result = try await loopbackServer.ensureHealthy()
+            if result.portChanged {
+                invalidateStalePortCache(activePort: result.port)
+            }
+            return result
         } catch {
             CoreLogger.shared.warn("HongguoService", "前台恢复本地媒体桥失败: \(error.localizedDescription)")
+            return LoopbackRecoveryResult(port: loopbackServer.port, restarted: false, portChanged: false)
+        }
+    }
+
+    private func invalidateStalePortCache(activePort: UInt16) {
+        let expectedPort = Int(activePort)
+        preparedCache = preparedCache.filter { _, entry in
+            entry.stream.localURL.port == expectedPort
         }
     }
 
@@ -92,8 +105,14 @@ public actor HongguoService {
         refresh: Bool = false
     ) async throws -> PreparedStream {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        if !refresh, let hit = preparedCache[vid], hit.expiresAtMs > nowMs, loopbackServer.isRunning {
+        if !refresh,
+           let hit = preparedCache[vid],
+           hit.expiresAtMs > nowMs,
+           loopbackServer.isURLMatchingCurrentPort(hit.stream.localURL) {
             return hit.stream
+        }
+        if !refresh, let hit = preparedCache[vid], !loopbackServer.isURLMatchingCurrentPort(hit.stream.localURL) {
+            preparedCache.removeValue(forKey: vid)
         }
         if refresh {
             preparedCache.removeValue(forKey: vid)
@@ -105,6 +124,12 @@ public actor HongguoService {
         }
 
         let task = Task<PreparedStream, Error> {
+            if refresh {
+                let recovery = try await self.loopbackServer.ensureHealthy()
+                if recovery.portChanged {
+                    self.invalidateStalePortCache(activePort: recovery.port)
+                }
+            }
             let playInfo = try await self.appSource.fetchPlayInfo(vid: vid, nextVids: nextVids, refresh: refresh)
             let ranked = await self.rankVariants(playInfo.variants)
             guard let primary = ranked.first else {
@@ -159,7 +184,11 @@ public actor HongguoService {
     /// Silently prepares the next episode in the background so standby AVPlayer slot switches seamlessly.
     public func preloadEpisode(vid: String, followingVids: [String] = []) {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        if let hit = preparedCache[vid], hit.expiresAtMs > nowMs { return }
+        if let hit = preparedCache[vid],
+           hit.expiresAtMs > nowMs,
+           loopbackServer.isURLMatchingCurrentPort(hit.stream.localURL) {
+            return
+        }
         if inFlightPrepare[vid] != nil { return }
         Task {
             _ = try? await self.prepareStream(vid: vid, nextVids: followingVids, refresh: false)

@@ -69,6 +69,8 @@ final class DualSlotPlayerController: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var episodeTask: Task<Void, Never>?
     private var standbyPreloadTask: Task<Void, Never>?
+    private var foregroundRecoveryTask: Task<Void, Never>?
+    private var autoRetryTask: Task<Void, Never>?
     private var danmakuTask: Task<Void, Never>?
     private var seasonsTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
@@ -79,9 +81,16 @@ final class DualSlotPlayerController: ObservableObject {
     private var timeObserverToken: Any?
     private weak var timeObserverPlayer: AVPlayer?
     private var endObserver: NSObjectProtocol?
+    private var failedToEndObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var presentationSizeObservation: NSKeyValueObservation?
+
+    private var backgroundedAt: Date?
+    private var autoRetryState = PlaybackAutoRetryState()
+    private var handledFailedItemId: ObjectIdentifier?
+    private var isSilentForegroundRebuilding: Bool = false
+    private var shouldResumeAfterSilentRebuild: Bool = false
 
     private var lastSavedPositionSec: Double = -10
     private var lastSavedAt: Date = .distantPast
@@ -128,9 +137,16 @@ final class DualSlotPlayerController: ObservableObject {
         loadTask?.cancel()
         episodeTask?.cancel()
         standbyPreloadTask?.cancel()
+        foregroundRecoveryTask?.cancel()
+        autoRetryTask?.cancel()
         danmakuTask?.cancel()
         seasonsTask?.cancel()
         toastTask?.cancel()
+        backgroundedAt = nil
+        isSilentForegroundRebuilding = false
+        shouldResumeAfterSilentRebuild = false
+        handledFailedItemId = nil
+        autoRetryState.reset()
         detachActiveObservers()
         slotA.pause()
         slotB.pause()
@@ -140,15 +156,153 @@ final class DualSlotPlayerController: ObservableObject {
         standbyPreparedStream = nil
     }
 
+    func handleEnterBackground() {
+        guard !isTornDown else { return }
+        if backgroundedAt == nil {
+            backgroundedAt = Date()
+        }
+        foregroundRecoveryTask?.cancel()
+        autoRetryTask?.cancel()
+        isSilentForegroundRebuilding = false
+        shouldResumeAfterSilentRebuild = false
+        activePlayer.pause()
+        standbyPlayer.pause()
+        isPlaying = false
+        persistProgressNow(force: true)
+    }
+
     func handleEnterForeground() {
         guard !isTornDown, let env else { return }
-        Task {
-            await env.service.handleEnterForeground()
-            let failed = activePlayer.currentItem?.status == .failed || activePlayer.error != nil
-            if failed {
-                let resumePos = currentTime
-                showToast("已恢复本地媒体通道，正在续播...")
-                playEpisode(at: currentEpisodeIndex, startPosition: resumePos, forceRefresh: true)
+        guard let bgAt = backgroundedAt else { return }
+        backgroundedAt = nil
+        let backgroundDuration = max(0, Date().timeIntervalSince(bgAt))
+
+        foregroundRecoveryTask?.cancel()
+        foregroundRecoveryTask = Task {
+            let serverResult = await env.service.handleEnterForeground()
+            guard !Task.isCancelled, !self.isTornDown else { return }
+
+            let decision = ForegroundRecoveryPolicy.decide(
+                ForegroundRecoveryContext(
+                    backgroundDuration: backgroundDuration,
+                    serverRestarted: serverResult.restarted,
+                    portChanged: serverResult.portChanged,
+                    currentServerPort: serverResult.port,
+                    activeStreamPort: self.currentStream?.localURL.port,
+                    activeItemFailed: self.activePlayer.currentItem?.status == .failed || self.activePlayer.error != nil,
+                    hasVisibleError: self.errorMessage != nil && !self.isByteVC2Error,
+                    standbyStreamPort: self.standbyPreparedStream?.localURL.port,
+                    standbyItemFailed: self.standbyPlayer.currentItem?.status == .failed,
+                    hasActiveEpisode: self.currentEpisode != nil && self.seriesDetail != nil
+                )
+            )
+
+            if decision.rebuildActiveItem {
+                await self.silentlyRebuildActiveEpisodeForForeground(forceRefresh: decision.forceRefreshSource)
+            } else if decision.refreshStandbyPreload {
+                self.clearStandby()
+                self.preloadNextEpisode()
+            }
+        }
+    }
+
+    /// Rebuilds the active episode channel silently after returning from background,
+    /// seeking back to the saved frame while staying paused (unless the user taps Play in the meantime).
+    private func silentlyRebuildActiveEpisodeForForeground(forceRefresh: Bool) async {
+        guard let env, let detail = seriesDetail, let ep = currentEpisode else { return }
+        let targetIndex = currentEpisodeIndex
+        let targetVid = ep.vid
+        let nextVids = collectFollowingVids(from: targetIndex, in: detail.episodes)
+
+        episodeTask?.cancel()
+        autoRetryTask?.cancel()
+        clearStandby()
+
+        isSilentForegroundRebuilding = true
+        shouldResumeAfterSilentRebuild = false
+        errorMessage = nil
+        isByteVC2Error = false
+        autoRetryState.reset()
+        activePlayer.pause()
+        isPlaying = false
+
+        do {
+            let stream = try await env.service.prepareStream(
+                vid: targetVid,
+                nextVids: nextVids,
+                refresh: forceRefresh
+            )
+            guard !Task.isCancelled, !isTornDown, currentEpisodeIndex == targetIndex else {
+                isSilentForegroundRebuilding = false
+                shouldResumeAfterSilentRebuild = false
+                return
+            }
+
+            let targetSeekPos = currentTime
+            let item = AVPlayerItem(url: stream.localURL)
+            item.preferredForwardBufferDuration = 12
+
+            detachActiveObservers()
+            activePlayer.isMuted = false
+            activePlayer.pause()
+            activePlayer.replaceCurrentItem(with: item)
+            currentStream = stream
+            updateVideoDimensions(stream: stream, presentationSize: item.presentationSize)
+            if stream.duration > 0 {
+                duration = stream.duration
+            }
+
+            if targetSeekPos > 0.5 {
+                let target = CMTime(seconds: targetSeekPos, preferredTimescale: 600)
+                _ = await activePlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                guard !Task.isCancelled, !isTornDown, currentEpisodeIndex == targetIndex else {
+                    isSilentForegroundRebuilding = false
+                    shouldResumeAfterSilentRebuild = false
+                    return
+                }
+                currentTime = targetSeekPos
+            }
+
+            attachActiveObservers(to: activePlayer, item: item)
+
+            let shouldPlayNow = shouldResumeAfterSilentRebuild
+            isSilentForegroundRebuilding = false
+            shouldResumeAfterSilentRebuild = false
+
+            if item.status == .failed {
+                if shouldPlayNow {
+                    handlePlaybackFailure(error: item.error, for: item)
+                }
+                return
+            }
+
+            if shouldPlayNow {
+                activePlayer.playImmediately(atRate: effectiveRate)
+                isPlaying = true
+            } else {
+                activePlayer.pause()
+                isPlaying = false
+                isBuffering = false
+            }
+            preloadNextEpisode()
+        } catch {
+            let shouldPlayNow = shouldResumeAfterSilentRebuild
+            isSilentForegroundRebuilding = false
+            shouldResumeAfterSilentRebuild = false
+            guard !Task.isCancelled, !isTornDown, currentEpisodeIndex == targetIndex else { return }
+
+            CoreLogger.shared.warn("Player", "前台静默重建通道失败: \(error.localizedDescription)")
+            if shouldPlayNow {
+                if let delayNs = autoRetryState.nextRetryDelayNanoseconds(for: error) {
+                    runSilentAutoRecovery(delayNanoseconds: delayNs, lastErrorDescription: error.localizedDescription)
+                } else {
+                    isBuffering = false
+                    isPlaying = false
+                    if let appErr = error as? AppSourceError, case .unsupportedByteVC2 = appErr {
+                        isByteVC2Error = true
+                    }
+                    errorMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -167,8 +321,13 @@ final class DualSlotPlayerController: ObservableObject {
         loadTask?.cancel()
         episodeTask?.cancel()
         standbyPreloadTask?.cancel()
+        foregroundRecoveryTask?.cancel()
+        autoRetryTask?.cancel()
         danmakuTask?.cancel()
         seasonsTask?.cancel()
+        isSilentForegroundRebuilding = false
+        shouldResumeAfterSilentRebuild = false
+        autoRetryState.reset()
         clearStandby()
 
         let isSwitchingSeries = (seriesDetail?.seriesId != nil && seriesDetail?.seriesId != seriesId)
@@ -264,7 +423,12 @@ final class DualSlotPlayerController: ObservableObject {
 
         episodeTask?.cancel()
         standbyPreloadTask?.cancel()
+        foregroundRecoveryTask?.cancel()
+        autoRetryTask?.cancel()
         danmakuTask?.cancel()
+        isSilentForegroundRebuilding = false
+        shouldResumeAfterSilentRebuild = false
+        autoRetryState.reset()
 
         let ep = detail.episodes[index]
         currentEpisodeIndex = index
@@ -279,13 +443,14 @@ final class DualSlotPlayerController: ObservableObject {
         // Fetch danmaku in background
         loadDanmaku(seriesId: detail.seriesId, vid: ep.vid)
 
-        // Fast-path: instant dual-slot swap if standby slot already buffered this episode!
+        // Fast-path: instant dual-slot swap if standby slot already buffered this episode on the active loopback port!
         if !forceRefresh,
            startPosition == nil,
            standbyPreparedVid == ep.vid,
            let readyStream = standbyPreparedStream,
            let standbyItem = standbyPlayer.currentItem,
-           standbyItem.status != .failed {
+           standbyItem.status != .failed,
+           env.service.loopbackServer.isURLMatchingCurrentPort(readyStream.localURL) {
             CoreLogger.shared.info("Player", "双槽秒切命中第 \(ep.vidIndex) 集 (\(ep.vid))")
             performStandbySwap(stream: readyStream)
             preloadNextEpisode()
@@ -439,10 +604,23 @@ final class DualSlotPlayerController: ObservableObject {
 
     func togglePlayPause() {
         if isPlaying {
+            shouldResumeAfterSilentRebuild = false
             activePlayer.pause()
             isPlaying = false
             persistProgressNow(force: true)
         } else {
+            if isSilentForegroundRebuilding {
+                shouldResumeAfterSilentRebuild = true
+                isBuffering = true
+                return
+            }
+            if activePlayer.currentItem == nil || activePlayer.currentItem?.status == .failed || activePlayer.error != nil {
+                autoRetryState.reset()
+                errorMessage = nil
+                isByteVC2Error = false
+                playEpisode(at: currentEpisodeIndex, startPosition: currentTime > 1 ? currentTime : nil, forceRefresh: true)
+                return
+            }
             if duration > 0 && currentTime >= duration - 0.5 {
                 seek(to: 0)
             }
@@ -560,6 +738,7 @@ final class DualSlotPlayerController: ObservableObject {
 
     private func attachActiveObservers(to player: AVPlayer, item: AVPlayerItem) {
         detachActiveObservers()
+        handledFailedItemId = nil
 
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         timeObserverPlayer = player
@@ -573,6 +752,9 @@ final class DualSlotPlayerController: ObservableObject {
                 let itemDur = player.currentItem?.duration.seconds ?? 0
                 if itemDur.isFinite && itemDur > 0 {
                     self.duration = itemDur
+                }
+                if self.isPlaying {
+                    self.autoRetryState.markPlaybackHealthy()
                 }
                 self.persistProgressIfNeeded()
             }
@@ -595,13 +777,25 @@ final class DualSlotPlayerController: ObservableObject {
             }
         }
 
+        failedToEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self, weak item] notification in
+            let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            Task { @MainActor in
+                guard let self, let item else { return }
+                self.handlePlaybackFailure(error: err ?? item.error, for: item)
+            }
+        }
+
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+            let status = observed.status
+            let err = observed.error
             Task { @MainActor in
                 guard let self else { return }
-                if observed.status == .failed {
-                    self.isBuffering = false
-                    self.isPlaying = false
-                    self.errorMessage = observed.error?.localizedDescription ?? "视频解码或播放失败"
+                if status == .failed {
+                    self.handlePlaybackFailure(error: err, for: observed)
                 }
             }
         }
@@ -623,12 +817,137 @@ final class DualSlotPlayerController: ObservableObject {
                 case .playing:
                     self.isBuffering = false
                     self.isPlaying = true
+                    self.autoRetryState.markPlaybackHealthy()
                 case .paused:
                     self.isBuffering = false
                     self.isPlaying = false
                 @unknown default:
                     break
                 }
+            }
+        }
+    }
+
+    private func handlePlaybackFailure(error: Error?, for failedItem: AVPlayerItem) {
+        guard !isTornDown else { return }
+        guard failedItem === activePlayer.currentItem else { return }
+        // Ignore transient failures caused while entering/staying in background; foreground return handles recovery.
+        guard backgroundedAt == nil else { return }
+
+        let itemId = ObjectIdentifier(failedItem)
+        guard handledFailedItemId != itemId else { return }
+        handledFailedItemId = itemId
+
+        let errDescription = error?.localizedDescription ?? "视频解码或播放失败"
+        if let delayNs = autoRetryState.nextRetryDelayNanoseconds(for: error) {
+            let attempt = autoRetryState.attemptCount
+            CoreLogger.shared.warn("Player", "播中异常触发静默自动恢复 (第 \(attempt)/\(PlaybackAutoRetryState.maxAutoRetries) 次): \(errDescription)")
+            runSilentAutoRecovery(delayNanoseconds: delayNs, lastErrorDescription: errDescription)
+            return
+        }
+
+        autoRetryTask?.cancel()
+        isBuffering = false
+        isPlaying = false
+        errorMessage = errDescription
+    }
+
+    private func runSilentAutoRecovery(delayNanoseconds: UInt64, lastErrorDescription: String) {
+        guard let env, let detail = seriesDetail, let ep = currentEpisode else {
+            isBuffering = false
+            isPlaying = false
+            errorMessage = lastErrorDescription
+            return
+        }
+
+        let targetIndex = currentEpisodeIndex
+        let targetVid = ep.vid
+        let resumePos = currentTime
+        let nextVids = collectFollowingVids(from: targetIndex, in: detail.episodes)
+
+        foregroundRecoveryTask?.cancel()
+        episodeTask?.cancel()
+        autoRetryTask?.cancel()
+        clearStandby()
+
+        detachActiveObservers()
+        errorMessage = nil
+        isByteVC2Error = false
+        isBuffering = true
+        isPlaying = false
+        activePlayer.pause()
+
+        autoRetryTask = Task {
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+                guard !Task.isCancelled, !self.isTornDown, self.currentEpisodeIndex == targetIndex else { return }
+            }
+
+            do {
+                _ = await env.service.handleEnterForeground()
+                guard !Task.isCancelled, !self.isTornDown, self.currentEpisodeIndex == targetIndex else { return }
+
+                let stream = try await env.service.prepareStream(
+                    vid: targetVid,
+                    nextVids: nextVids,
+                    refresh: true
+                )
+                guard !Task.isCancelled, !self.isTornDown, self.currentEpisodeIndex == targetIndex else { return }
+
+                let item = AVPlayerItem(url: stream.localURL)
+                item.preferredForwardBufferDuration = 12
+
+                self.detachActiveObservers()
+                self.activePlayer.isMuted = false
+                self.activePlayer.pause()
+                self.activePlayer.replaceCurrentItem(with: item)
+                self.currentStream = stream
+                self.updateVideoDimensions(stream: stream, presentationSize: item.presentationSize)
+                if stream.duration > 0 {
+                    self.duration = stream.duration
+                }
+
+                if resumePos > 1 {
+                    let target = CMTime(seconds: resumePos, preferredTimescale: 600)
+                    _ = await self.activePlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                    guard !Task.isCancelled, !self.isTornDown, self.currentEpisodeIndex == targetIndex else { return }
+                    self.currentTime = resumePos
+                }
+
+                self.attachActiveObservers(to: self.activePlayer, item: item)
+
+                if item.status == .failed {
+                    self.handlePlaybackFailure(error: item.error, for: item)
+                    return
+                }
+
+                self.activePlayer.playImmediately(atRate: self.effectiveRate)
+                self.isPlaying = true
+                self.persistProgressNow(force: true)
+                self.preloadNextEpisode()
+            } catch let appErr as AppSourceError {
+                guard !Task.isCancelled, !self.isTornDown, self.currentEpisodeIndex == targetIndex else { return }
+                if let nextDelay = self.autoRetryState.nextRetryDelayNanoseconds(for: appErr) {
+                    CoreLogger.shared.warn("Player", "静默自动恢复准备失败，继续重试: \(appErr.localizedDescription)")
+                    self.runSilentAutoRecovery(delayNanoseconds: nextDelay, lastErrorDescription: appErr.localizedDescription)
+                    return
+                }
+                self.isBuffering = false
+                self.isPlaying = false
+                if case .unsupportedByteVC2 = appErr {
+                    self.isByteVC2Error = true
+                }
+                self.errorMessage = appErr.localizedDescription
+            } catch {
+                guard !Task.isCancelled, !self.isTornDown, self.currentEpisodeIndex == targetIndex else { return }
+                if let nextDelay = self.autoRetryState.nextRetryDelayNanoseconds(for: error) {
+                    CoreLogger.shared.warn("Player", "静默自动恢复准备失败，继续重试: \(error.localizedDescription)")
+                    self.runSilentAutoRecovery(delayNanoseconds: nextDelay, lastErrorDescription: error.localizedDescription)
+                    return
+                }
+                self.isBuffering = false
+                self.isPlaying = false
+                self.errorMessage = error.localizedDescription
             }
         }
     }
@@ -643,6 +962,10 @@ final class DualSlotPlayerController: ObservableObject {
             NotificationCenter.default.removeObserver(endObserver)
         }
         endObserver = nil
+        if let failedToEndObserver {
+            NotificationCenter.default.removeObserver(failedToEndObserver)
+        }
+        failedToEndObserver = nil
         statusObservation?.invalidate()
         statusObservation = nil
         presentationSizeObservation?.invalidate()

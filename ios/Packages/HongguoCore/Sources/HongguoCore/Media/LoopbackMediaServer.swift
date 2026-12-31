@@ -17,12 +17,28 @@ public enum LoopbackServerError: Error, LocalizedError, Sendable {
     }
 }
 
+public struct LoopbackRecoveryResult: Sendable, Equatable {
+    public let port: UInt16
+    public let restarted: Bool
+    public let portChanged: Bool
+
+    public init(port: UInt16, restarted: Bool, portChanged: Bool) {
+        self.port = port
+        self.restarted = restarted
+        self.portChanged = portChanged
+    }
+}
+
 public final class LoopbackMediaServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.bigli99.hongguo.loopback-media", qos: .userInitiated)
+    private let probeQueue = DispatchQueue(label: "com.bigli99.hongguo.loopback-probe", qos: .userInitiated)
     private let lock = NSLock()
 
     private var listener: NWListener?
     private var boundPort: UInt16 = 0
+    private var lastBoundPort: UInt16 = 0
+    private var inFlightStart: (id: UUID, task: Task<UInt16, Error>)?
+    private var inFlightHealthCheck: (id: UUID, task: Task<LoopbackRecoveryResult, Error>)?
     private let sessionToken: String
     private var sources: [String: any MediaByteSource] = [:]
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
@@ -39,17 +55,130 @@ public final class LoopbackMediaServer: @unchecked Sendable {
         lock.withLock { listener != nil && boundPort > 0 }
     }
 
-    /// Starts the loopback listener on 127.0.0.1 with an ephemeral port. Idempotent if already running.
+    public func isURLMatchingCurrentPort(_ url: URL) -> Bool {
+        let activePort = lock.withLock { listener != nil ? boundPort : 0 }
+        guard activePort > 0 else { return false }
+        return url.port == Int(activePort)
+    }
+
+    /// Starts the loopback listener on 127.0.0.1, preferring the previously bound port if available.
+    /// Concurrent callers share the same in-flight startup task to avoid spawning duplicate listeners.
     @discardableResult
     public func ensureRunning() async throws -> UInt16 {
-        let existingPort: UInt16 = lock.withLock {
-            listener != nil ? boundPort : 0
+        enum StartAction {
+            case alreadyRunning(UInt16)
+            case join(Task<UInt16, Error>)
+            case start(UUID, Task<UInt16, Error>)
         }
-        if existingPort > 0 { return existingPort }
 
+        let action: StartAction = lock.withLock {
+            if listener != nil && boundPort > 0 {
+                return .alreadyRunning(boundPort)
+            }
+            if let existing = inFlightStart {
+                return .join(existing.task)
+            }
+            let preferredPort = lastBoundPort > 0 ? lastBoundPort : nil
+            let taskId = UUID()
+            let task = Task<UInt16, Error> {
+                try await self.startWithPreferredPortFallback(preferredPort: preferredPort)
+            }
+            inFlightStart = (taskId, task)
+            return .start(taskId, task)
+        }
+
+        switch action {
+        case .alreadyRunning(let port):
+            return port
+        case .join(let task):
+            return try await task.value
+        case .start(let taskId, let task):
+            defer {
+                lock.withLock {
+                    if inFlightStart?.id == taskId {
+                        inFlightStart = nil
+                    }
+                }
+            }
+            return try await task.value
+        }
+    }
+
+    /// Actively verifies the loopback listener responds on 127.0.0.1 (catching iOS background socket reclaim)
+    /// and restarts it if unreachable, preferring the previous port before falling back to an ephemeral port.
+    /// Concurrent callers share the same in-flight recovery task.
+    @discardableResult
+    public func ensureHealthy(probeTimeoutSeconds: Double = 0.3) async throws -> LoopbackRecoveryResult {
+        enum HealthAction {
+            case join(Task<LoopbackRecoveryResult, Error>)
+            case run(UUID, Task<LoopbackRecoveryResult, Error>)
+        }
+
+        let action: HealthAction = lock.withLock {
+            if let existing = inFlightHealthCheck {
+                return .join(existing.task)
+            }
+            let taskId = UUID()
+            let task = Task<LoopbackRecoveryResult, Error> {
+                try await self.performHealthCheckAndRecover(probeTimeoutSeconds: probeTimeoutSeconds)
+            }
+            inFlightHealthCheck = (taskId, task)
+            return .run(taskId, task)
+        }
+
+        switch action {
+        case .join(let task):
+            return try await task.value
+        case .run(let taskId, let task):
+            defer {
+                lock.withLock {
+                    if inFlightHealthCheck?.id == taskId {
+                        inFlightHealthCheck = nil
+                    }
+                }
+            }
+            return try await task.value
+        }
+    }
+
+    private func performHealthCheckAndRecover(probeTimeoutSeconds: Double) async throws -> LoopbackRecoveryResult {
+        let (runningPort, previousPort): (UInt16, UInt16) = lock.withLock {
+            (listener != nil ? boundPort : 0, lastBoundPort)
+        }
+
+        if runningPort > 0 {
+            let alive = await probeHealth(port: runningPort, timeoutSeconds: probeTimeoutSeconds)
+            if alive {
+                return LoopbackRecoveryResult(port: runningPort, restarted: false, portChanged: false)
+            }
+            CoreLogger.shared.warn("LoopbackServer", "本地媒体桥探活失败(端口 \(runningPort))，准备重建监听")
+            stopListenerPreservingSources()
+        }
+
+        let newPort = try await ensureRunning()
+        let portChanged = previousPort > 0 && newPort != previousPort
+        if portChanged {
+            CoreLogger.shared.info("LoopbackServer", "本地媒体桥端口变更: \(previousPort) -> \(newPort)")
+        }
+        return LoopbackRecoveryResult(port: newPort, restarted: true, portChanged: portChanged)
+    }
+
+    private func startWithPreferredPortFallback(preferredPort: UInt16?) async throws -> UInt16 {
+        if let preferredPort, preferredPort > 0 {
+            do {
+                return try await startListener(preferredPort: preferredPort)
+            } catch {
+                CoreLogger.shared.info("LoopbackServer", "复用原端口 \(preferredPort) 失败，回退至随机端口: \(error.localizedDescription)")
+            }
+        }
+        return try await startListener(preferredPort: nil)
+    }
+
+    private func startListener(preferredPort: UInt16?) async throws -> UInt16 {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        let targetPort: NWEndpoint.Port = preferredPort.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: targetPort)
 
         let newListener = try NWListener(using: params)
 
@@ -74,15 +203,31 @@ public final class LoopbackMediaServer: @unchecked Sendable {
             newListener.stateUpdateHandler = { [weak self] state in
                 switch state {
                 case .ready:
+                    guard let self else {
+                        newListener.cancel()
+                        once.resume(with: .failure(LoopbackServerError.failedToStart("本地媒体服务已释放")))
+                        return
+                    }
                     if let assigned = newListener.port?.rawValue, assigned > 0 {
-                        self?.lock.withLock {
-                            self?.listener = newListener
-                            self?.boundPort = assigned
+                        let replacedListener: NWListener? = self.lock.withLock {
+                            let old = (self.listener !== newListener) ? self.listener : nil
+                            self.listener = newListener
+                            self.boundPort = assigned
+                            self.lastBoundPort = assigned
+                            return old
                         }
+                        replacedListener?.cancel()
                         CoreLogger.shared.info("LoopbackServer", "本地媒体桥已启动: http://127.0.0.1:\(assigned)")
                         once.resume(with: .success(assigned))
                     } else {
+                        newListener.cancel()
                         once.resume(with: .failure(LoopbackServerError.failedToStart("未分配有效端口")))
+                    }
+                case .waiting(let error):
+                    // When binding a fixed preferred port that is busy, NWListener may enter .waiting; fail fast to fallback.
+                    if preferredPort != nil {
+                        newListener.cancel()
+                        once.resume(with: .failure(LoopbackServerError.failedToStart(error.localizedDescription)))
                     }
                 case .failed(let error):
                     self?.lock.withLock {
@@ -115,7 +260,100 @@ public final class LoopbackMediaServer: @unchecked Sendable {
         return readyPort
     }
 
-    public func stop() {
+    private func probeHealth(port: UInt16, timeoutSeconds: Double) async -> Bool {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return false }
+        let token = sessionToken
+        let clampedTimeout = max(0.05, min(2.0, timeoutSeconds))
+
+        final class OnceBool: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            private var timeoutItem: DispatchWorkItem?
+            private let continuation: CheckedContinuation<Bool, Never>
+            private let connection: NWConnection
+
+            init(continuation: CheckedContinuation<Bool, Never>, connection: NWConnection) {
+                self.continuation = continuation
+                self.connection = connection
+            }
+
+            func attachTimeout(_ item: DispatchWorkItem) {
+                let alreadyDone: Bool = lock.withLock {
+                    if done { return true }
+                    timeoutItem = item
+                    return false
+                }
+                if alreadyDone {
+                    item.cancel()
+                }
+            }
+
+            func finish(_ ok: Bool) {
+                let result: (shouldResume: Bool, itemToCancel: DispatchWorkItem?) = lock.withLock {
+                    if done { return (false, nil) }
+                    done = true
+                    let item = timeoutItem
+                    timeoutItem = nil
+                    return (true, item)
+                }
+                if result.shouldResume {
+                    result.itemToCancel?.cancel()
+                    connection.stateUpdateHandler = nil
+                    connection.cancel()
+                    continuation.resume(returning: ok)
+                }
+            }
+        }
+
+        return await withCheckedContinuation { continuation in
+            let conn = NWConnection(
+                host: .ipv4(.loopback),
+                port: nwPort,
+                using: .tcp
+            )
+            let once = OnceBool(continuation: continuation, connection: conn)
+            let timeoutItem = DispatchWorkItem { [weak once] in
+                once?.finish(false)
+            }
+            once.attachTimeout(timeoutItem)
+
+            let request = Data("HEAD /health/\(token) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n".utf8)
+
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    conn.send(content: request, completion: .contentProcessed { sendError in
+                        if sendError != nil {
+                            once.finish(false)
+                            return
+                        }
+                        conn.receive(minimumIncompleteLength: 1, maximumLength: 256) { content, _, _, recvError in
+                            if recvError != nil {
+                                once.finish(false)
+                                return
+                            }
+                            guard let content,
+                                  let text = String(data: content, encoding: .utf8),
+                                  text.contains("200 OK") else {
+                                once.finish(false)
+                                return
+                            }
+                            once.finish(true)
+                        }
+                    })
+                case .waiting, .failed, .cancelled:
+                    once.finish(false)
+                default:
+                    break
+                }
+            }
+
+            probeQueue.asyncAfter(deadline: .now() + clampedTimeout, execute: timeoutItem)
+            conn.start(queue: probeQueue)
+        }
+    }
+
+    private func stopListenerPreservingSources() {
         let (listenerToStop, conns): (NWListener?, [NWConnection]) = lock.withLock {
             let l = listener
             let c = Array(activeConnections.values)
@@ -124,6 +362,25 @@ public final class LoopbackMediaServer: @unchecked Sendable {
             activeConnections.removeAll()
             return (l, c)
         }
+        for c in conns { c.cancel() }
+        listenerToStop?.cancel()
+    }
+
+    public func stop() {
+        let (listenerToStop, conns, startTask, healthTask): (NWListener?, [NWConnection], Task<UInt16, Error>?, Task<LoopbackRecoveryResult, Error>?) = lock.withLock {
+            let l = listener
+            let c = Array(activeConnections.values)
+            let st = inFlightStart?.task
+            let ht = inFlightHealthCheck?.task
+            listener = nil
+            boundPort = 0
+            inFlightStart = nil
+            inFlightHealthCheck = nil
+            activeConnections.removeAll()
+            return (l, c, st, ht)
+        }
+        startTask?.cancel()
+        healthTask?.cancel()
         for c in conns { c.cancel() }
         listenerToStop?.cancel()
     }
@@ -237,8 +494,21 @@ public final class LoopbackMediaServer: @unchecked Sendable {
             }
         }
 
-        // Validate /stream/<token>/<streamId>.mp4
+        // Handle /health/<token> liveness probe
         let components = rawPath.split(separator: "/").map(String.init)
+        if components.count == 2,
+           components[0] == "health",
+           constantTimeEqual(components[1], sessionToken) {
+            if method == "HEAD" {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                sendAndClose(connection: connection, data: Data(head.utf8))
+            } else {
+                sendSimpleResponse(connection: connection, status: "200 OK", body: "ok")
+            }
+            return
+        }
+
+        // Validate /stream/<token>/<streamId>.mp4
         guard components.count == 3,
               components[0] == "stream",
               constantTimeEqual(components[1], sessionToken) else {

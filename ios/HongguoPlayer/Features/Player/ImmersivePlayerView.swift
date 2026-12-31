@@ -166,8 +166,10 @@ struct ImmersivePlayerView: View {
         }
         .onChange(of: scenePhase) { newPhase in
             switch newPhase {
-            case .background, .inactive:
+            case .inactive:
                 controller.persistProgressNow(force: true)
+            case .background:
+                controller.handleEnterBackground()
             case .active:
                 controller.handleEnterForeground()
             @unknown default:
