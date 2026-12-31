@@ -31,7 +31,7 @@ public actor HongguoService {
     public let recommend: RecommendClient
     public let searchClient: SearchClient
     public let danmaku: DanmakuClient
-    public let loopbackServer: LoopbackMediaServer
+    nonisolated public let loopbackServer: LoopbackMediaServer
     public let userStore: UserStore
     public let hostMetrics: HostMetricsTracker
     public let account: AccountClient
